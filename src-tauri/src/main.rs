@@ -903,34 +903,236 @@ mod native {
         }
     }
 
-    fn resolve_ahk_exe(custom: &str) -> Option<PathBuf> {
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum AhkVersion {
+        V1,
+        V2,
+        Auto,
+    }
+
+    fn detect_ahk_version(script: &str) -> AhkVersion {
+        let mut v1_score: i32 = 0;
+        let mut v2_score: i32 = 0;
+
+        for raw in script.lines() {
+            let trimmed = raw.trim().trim_start_matches('\u{FEFF}');
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                continue;
+            }
+            let code_only = trimmed.split(" ;").next().unwrap_or(trimmed);
+            let lower = code_only.to_ascii_lowercase();
+
+            if let Some(rest) = lower.strip_prefix("#requires autohotkey") {
+                if rest.contains("v2") || rest.trim_start().starts_with('2') {
+                    return AhkVersion::V2;
+                }
+                if rest.contains("v1") || rest.trim_start().starts_with('1') {
+                    return AhkVersion::V1;
+                }
+            }
+
+            // Strong AutoHotkey v1-only directives / comma-command syntax
+            if lower.starts_with("#noenv")
+                || lower.starts_with("setbatchlines")
+                || lower.starts_with("setkeydelay,")
+                || lower.starts_with("setmousedelay,")
+                || lower.starts_with("setcontroldelay,")
+                || lower.starts_with("setwindelay,")
+                || lower.starts_with("setdefaultmousespeed,")
+                || lower.starts_with("setworkingdir,")
+                || lower.starts_with("setworkingdir ")
+                || lower.starts_with("sendmode,")
+                || lower.starts_with("coordmode,")
+                || lower.starts_with("gui,")
+                || lower.starts_with("gui ")
+                || lower.starts_with("msgbox,")
+                || lower.starts_with("gosub,")
+                || lower.starts_with("gosub ")
+                || lower.starts_with("stringreplace,")
+                || lower.starts_with("stringsplit,")
+                || lower.starts_with("stringtrim")
+                || lower.starts_with("ifwinexist")
+                || lower.starts_with("ifwinactive")
+                || lower.starts_with("ifeq,")
+                || lower.starts_with("ifneq,")
+                || lower.starts_with("ifgreater,")
+                || lower.starts_with("ifless,")
+                || lower.starts_with("ifinstring,")
+                || lower.starts_with("ifnotexist,")
+                || lower.starts_with("winget,")
+                || lower.starts_with("winmove,")
+                || lower.starts_with("controlsend,")
+                || lower.starts_with("controlclick,")
+                || lower.starts_with("imagesearch,")
+                || lower.starts_with("pixelsearch,")
+                || lower.starts_with("pixelgetcolor,")
+                || lower.starts_with("iniread,")
+                || lower.starts_with("iniwrite,")
+                || lower.starts_with("fileappend,")
+                || lower.starts_with("fileread,")
+                || lower.starts_with("settimer,")
+            {
+                v1_score += 2;
+            }
+
+            // Strong AutoHotkey v2-only syntax
+            if lower.contains(":= gui(")
+                || lower.contains(":=gui(")
+                || lower.starts_with("gui(")
+                || lower.contains(":= map(")
+                || lower.contains(":= array(")
+                || lower.contains(":= buffer(")
+                || lower.contains("a_clipboard")
+                || lower.starts_with("setkeydelay(")
+                || lower.starts_with("setmousedelay(")
+                || lower.starts_with("sendmode(")
+                || lower.starts_with("coordmode(")
+                || lower.starts_with("msgbox(")
+                || lower.starts_with("settimer(")
+                || lower.starts_with("iniread(")
+                || lower.starts_with("iniwrite(")
+                || lower.starts_with("fileappend(")
+                || lower.starts_with("fileread(")
+                || lower.starts_with("pixelsearch(")
+                || lower.starts_with("imagesearch(")
+                || lower.starts_with("controlsend(")
+                || lower.starts_with("controlclick(")
+                || lower.starts_with("wingettitle(")
+                || lower.starts_with("winactivate(")
+            {
+                v2_score += 2;
+            }
+        }
+
+        if v1_score > v2_score && v1_score > 0 {
+            AhkVersion::V1
+        } else if v2_score > v1_score && v2_score > 0 {
+            AhkVersion::V2
+        } else {
+            AhkVersion::Auto
+        }
+    }
+
+    fn ahk_install_roots() -> Vec<PathBuf> {
+        let mut roots = vec![
+            PathBuf::from(r"C:\Program Files\AutoHotkey"),
+            PathBuf::from(r"C:\Program Files (x86)\AutoHotkey"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            roots.push(PathBuf::from(format!(r"{local}\Programs\AutoHotkey")));
+        }
+        roots
+    }
+
+    fn find_versioned_exe(prefix: &str, exe_names: &[&str]) -> Option<PathBuf> {
+        for root in ahk_install_roots() {
+            if !root.exists() {
+                continue;
+            }
+            // Scan versioned subfolders like v1.1.37.02 or v2.0.18 (newest first)
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut subdirs: Vec<(String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if !p.is_dir() {
+                            return None;
+                        }
+                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                        if name.starts_with(prefix) {
+                            Some((name, p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, dir) in subdirs {
+                    for exe in exe_names {
+                        let candidate = dir.join(exe);
+                        if candidate.exists() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            // Fallback to legacy root executables
+            for exe in exe_names {
+                let candidate = root.join(exe);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_ux_exe() -> Option<PathBuf> {
+        for root in ahk_install_roots() {
+            let ux = root.join("UX").join("AutoHotkeyUX.exe");
+            if ux.exists() {
+                return Some(ux);
+            }
+        }
+        None
+    }
+
+    fn resolve_ahk_exe(custom: &str, script_text: &str) -> Result<PathBuf, String> {
         let trimmed = custom.trim().trim_matches('"');
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if p.exists() {
-                return Some(p);
+                return Ok(p);
             }
+            return Err(format!("AutoHotkey executable not found at: {trimmed}"));
         }
-        let mut candidates = vec![
-            r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe".to_string(),
-            r"C:\Program Files\AutoHotkey\v2\AutoHotkey.exe".to_string(),
-            r"C:\Program Files\AutoHotkey\AutoHotkeyU64.exe".to_string(),
-            r"C:\Program Files\AutoHotkey\AutoHotkey.exe".to_string(),
-            r"C:\Program Files (x86)\AutoHotkey\AutoHotkeyU32.exe".to_string(),
-            r"C:\Program Files (x86)\AutoHotkey\AutoHotkey.exe".to_string(),
+
+        let v1_names = [
+            "AutoHotkeyU64.exe",
+            "AutoHotkeyU32.exe",
+            "AutoHotkeyA32.exe",
         ];
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(format!(r"{local}\Programs\AutoHotkey\v2\AutoHotkey64.exe"));
-            candidates.push(format!(r"{local}\Programs\AutoHotkey\v2\AutoHotkey.exe"));
-            candidates.push(format!(r"{local}\Programs\AutoHotkey\AutoHotkey.exe"));
-        }
-        for c in candidates {
-            let p = PathBuf::from(c);
-            if p.exists() {
-                return Some(p);
+        let v2_names = ["AutoHotkey64.exe", "AutoHotkey32.exe", "AutoHotkey.exe"];
+
+        match detect_ahk_version(script_text) {
+            AhkVersion::V1 => {
+                if let Some(p) = find_versioned_exe("v1", &v1_names) {
+                    return Ok(p);
+                }
+                if let Some(p) = find_ux_exe() {
+                    return Ok(p);
+                }
+                // Check legacy root AutoHotkey.exe only if v1 subfolder doesn't exist
+                for root in ahk_install_roots() {
+                    let legacy = root.join("AutoHotkey.exe");
+                    if legacy.exists() {
+                        return Ok(legacy);
+                    }
+                }
+                Err("This script uses AutoHotkey v1 syntax, but AutoHotkey v1.1 was not found. Install AutoHotkey v1.1 or set its path in Details → AHK path.".into())
+            }
+            AhkVersion::V2 => {
+                if let Some(p) = find_versioned_exe("v2", &v2_names) {
+                    return Ok(p);
+                }
+                if let Some(p) = find_ux_exe() {
+                    return Ok(p);
+                }
+                Err("This script uses AutoHotkey v2 syntax, but AutoHotkey v2 was not found. Install AutoHotkey v2 or set its path in Details → AHK path.".into())
+            }
+            AhkVersion::Auto => {
+                if let Some(p) = find_ux_exe() {
+                    return Ok(p);
+                }
+                if let Some(p) = find_versioned_exe("v2", &v2_names) {
+                    return Ok(p);
+                }
+                if let Some(p) = find_versioned_exe("v1", &v1_names) {
+                    return Ok(p);
+                }
+                Err("AutoHotkey executable not found. Install AutoHotkey v2/v1 or set its path in Details → AHK path.".into())
             }
         }
-        None
     }
 
     fn stop_locked(st: &mut AhkState) {
@@ -966,28 +1168,13 @@ mod native {
         let mut st = ahk_state().lock().unwrap();
         stop_locked(&mut st);
 
-        let exe = match resolve_ahk_exe(&exe_path) {
-            Some(p) => p,
-            None => {
-                return AhkStatus {
-                    alive: false,
-                    pid: 0,
-                    docked: true,
-                    has_window: false,
-                    win_width: 0,
-                    win_height: 0,
-                    message: "AutoHotkey executable not found. Install AutoHotkey v2/v1 or set its path.".into(),
-                };
-            }
-        };
-
         let explicit_path = script_path_opt
             .unwrap_or_default()
             .trim()
             .trim_matches('"')
             .to_string();
 
-        let (target_script, work_dir) = if !explicit_path.is_empty() {
+        let (target_script, work_dir, script_text_for_detect) = if !explicit_path.is_empty() {
             let p = PathBuf::from(&explicit_path);
             if !p.exists() {
                 return AhkStatus {
@@ -1000,11 +1187,18 @@ mod native {
                     message: format!("Script file not found: {}", explicit_path),
                 };
             }
+            let file_text = std::fs::read_to_string(&p).unwrap_or_else(|_| script.clone());
             let dir = p.parent().map(|d| d.to_path_buf());
-            (p, dir)
+            (p, dir, file_text)
         } else {
             let temp_path = std::env::temp_dir().join("expietask_run.ahk");
-            if let Err(err) = std::fs::write(&temp_path, script) {
+            // Prepend UTF-8 BOM so AutoHotkey v1 preserves Unicode icons/emojis cleanly
+            let content = if script.starts_with('\u{FEFF}') {
+                script.clone()
+            } else {
+                format!("\u{FEFF}{script}")
+            };
+            if let Err(err) = std::fs::write(&temp_path, content) {
                 return AhkStatus {
                     alive: false,
                     pid: 0,
@@ -1015,7 +1209,22 @@ mod native {
                     message: format!("Failed to write temp script: {err}"),
                 };
             }
-            (temp_path, None)
+            (temp_path, None, script)
+        };
+
+        let exe = match resolve_ahk_exe(&exe_path, &script_text_for_detect) {
+            Ok(p) => p,
+            Err(msg) => {
+                return AhkStatus {
+                    alive: false,
+                    pid: 0,
+                    docked: true,
+                    has_window: false,
+                    win_width: 0,
+                    win_height: 0,
+                    message: msg,
+                };
+            }
         };
 
         let pre_guis = snapshot_existing_ahk_guis();
@@ -1205,10 +1414,12 @@ mod native {
         }
 
         // Continuously upgrade if a larger/real AutoHotkeyGUI replaces a splash or dialog!
+        // Require score >= 50_000_000 (AutoHotkeyGUI only) so error popups (#32770) stay visible.
         if !just_attached {
             let (cand_hwnd, cand_score) =
                 find_best_ahk_window(st.pid, parent_hwnd, &st.pre_existing_guis);
             let should_attach = cand_hwnd != 0
+                && cand_score >= 50_000_000
                 && (!hwnd_still_alive
                     || (cand_hwnd != st.hwnd && cand_score > st.hwnd_score + 20_000));
 
