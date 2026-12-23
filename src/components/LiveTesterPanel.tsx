@@ -251,10 +251,6 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
             : 'Ready'}
         </span>
         <span className="font-mono text-[11px] tabular-nums" style={{color: 'var(--ex-mono-text)'}}>
-          {count === 69 && <span className="mr-1.5 font-sans text-[10px] opacity-65">nice</span>}
-          {count === 420 && <span className="mr-1.5 font-sans text-[10px] opacity-65">chill</span>}
-          {count === 1000 && <span className="mr-1.5 font-sans text-[10px] opacity-65">1k club</span>}
-          {count === 1337 && <span className="mr-1.5 font-sans text-[10px] opacity-65">leet</span>}
           {count.toLocaleString()}
           <span className="mx-1.5" style={{color: 'var(--ex-muted)'}}>·</span>
           {rate.toFixed(1)}/s

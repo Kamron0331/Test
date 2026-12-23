@@ -238,11 +238,6 @@
   letter-spacing: var(--ex-letter-spacing);
 }
 
-.ex-theme-shell[data-egg='stealth'] {
-  --ex-accent: #7dd3fc !important;
-  --ex-focus-ring: rgba(125, 211, 252, 0.55) !important;
-}
-
 /* Box Style: Pill */
 [data-box='pill'] .ex-field,
 [data-box='pill'] .ex-btn-ghost,

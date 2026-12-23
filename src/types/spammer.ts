@@ -477,6 +477,36 @@ export const FONT_OPTIONS: FontOption[] = [
   {id: 'pressstart', label: 'Press Start 2P', cssFamily: "'Press Start 2P', monospace", winFont: 'Lucida Console'},
 ];
 
+export interface WatchdogConfig {
+  enabled: boolean;
+  autoRestartOnCrash: boolean;
+  autoRestartOnFreeze: boolean;
+  freezeTimeoutSec: number;
+  cooldownSec: number;
+  maxRestarts: number; // 0 = unlimited
+  webhookUrl: string;
+  alertOnCrash: boolean;
+  alertOnRestart: boolean;
+  alertOnMaxRestarts: boolean;
+  alertOnManual: boolean;
+  heartbeatMins: 0 | 30 | 60 | 120;
+}
+
+export const DEFAULT_WATCHDOG_CONFIG: WatchdogConfig = {
+  enabled: false,
+  autoRestartOnCrash: true,
+  autoRestartOnFreeze: true,
+  freezeTimeoutSec: 15,
+  cooldownSec: 5,
+  maxRestarts: 10,
+  webhookUrl: '',
+  alertOnCrash: true,
+  alertOnRestart: true,
+  alertOnMaxRestarts: true,
+  alertOnManual: false,
+  heartbeatMins: 0,
+};
+
 export interface SpammerConfig {
   engineMode: EngineMode;
 
@@ -531,6 +561,9 @@ export interface SpammerConfig {
   ahkExePath: string;
   ahkScriptPath?: string;
 
+  // AFK Crash Watchdog
+  watchdog?: WatchdogConfig;
+
   // Full UI customization
   uiLayout: UiLayoutConfig;
 }
@@ -578,6 +611,7 @@ export const DEFAULT_CONFIG: SpammerConfig = {
   ahkScript: `; Press F7 to send text, Esc to stop\n#Requires AutoHotkey v2.0\nF7::SendText("hello")\n`,
   ahkExePath: '',
   ahkScriptPath: '',
+  watchdog: DEFAULT_WATCHDOG_CONFIG,
   uiLayout: DEFAULT_UI_LAYOUT,
 };
 

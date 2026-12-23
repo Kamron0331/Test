@@ -162,6 +162,9 @@ export interface NativeAhkStatus {
   winWidth: number;
   winHeight: number;
   message: string;
+  exitCode?: number | null;
+  errorDialogText?: string;
+  windowHung?: boolean;
 }
 
 export async function launchNativeAhk(

@@ -38,6 +38,9 @@ struct AhkStatus {
     win_width: i32,
     win_height: i32,
     message: String,
+    exit_code: Option<i32>,
+    error_dialog_text: String,
+    window_hung: bool,
 }
 
 #[cfg(windows)]
@@ -153,15 +156,22 @@ mod native {
         fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn EnumChildWindows(
+            hwnd_parent: isize,
+            cb: extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn IsWindow(hwnd: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsHungAppWindow(hwnd: isize) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
         fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn GetClientRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn RedrawWindow(hwnd: isize, lprc_update: isize, hrgn_update: isize, flags: u32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
@@ -643,6 +653,7 @@ mod native {
         docked: bool,
         rect: (i32, i32, i32, i32),
         pre_existing_guis: HashSet<isize>,
+        script_name: String,
         message: String,
     }
 
@@ -661,6 +672,7 @@ mod native {
                 docked: true,
                 rect: (24, 100, 640, 320),
                 pre_existing_guis: HashSet::new(),
+                script_name: String::new(),
                 message: String::new(),
             }
         }
@@ -785,6 +797,118 @@ mod native {
             EnumWindows(enum_cb, (&mut ctx as *mut EnumSearch) as isize);
         }
         (ctx.best_hwnd, ctx.best_score)
+    }
+
+    struct DialogChildCollect {
+        parts: Vec<String>,
+    }
+
+    extern "system" fn dialog_child_cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut DialogChildCollect);
+            let mut cls_buf = [0u16; 32];
+            let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if clen <= 0 {
+                return 1;
+            }
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if cls != "Static" {
+                return 1;
+            }
+            let mut txt_buf = [0u16; 512];
+            let tlen = GetWindowTextW(hwnd, txt_buf.as_mut_ptr(), txt_buf.len() as i32);
+            if tlen > 0 {
+                let text = String::from_utf16_lossy(&txt_buf[..tlen as usize])
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    ctx.parts.push(text);
+                }
+            }
+        }
+        1
+    }
+
+    struct DialogSearch {
+        target_pid: u32,
+        script_name_lower: String,
+        found_text: String,
+    }
+
+    extern "system" fn dialog_enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut DialogSearch);
+            if !ctx.found_text.is_empty() || IsWindowVisible(hwnd) == 0 {
+                return if ctx.found_text.is_empty() { 1 } else { 0 };
+            }
+            let mut cls_buf = [0u16; 32];
+            let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if clen <= 0 {
+                return 1;
+            }
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if cls != "#32770" {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let mut title_buf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if tlen > 0 {
+                String::from_utf16_lossy(&title_buf[..tlen as usize])
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let same_pid = ctx.target_pid != 0 && pid == ctx.target_pid;
+            let name_match = !ctx.script_name_lower.is_empty()
+                && title.to_ascii_lowercase().contains(&ctx.script_name_lower);
+            if !same_pid && !name_match {
+                return 1;
+            }
+
+            let mut children = DialogChildCollect { parts: Vec::new() };
+            EnumChildWindows(
+                hwnd,
+                dialog_child_cb,
+                (&mut children as *mut DialogChildCollect) as isize,
+            );
+            let mut combined = String::new();
+            if !title.is_empty() {
+                combined.push_str(&title);
+            }
+            for part in children.parts {
+                if !combined.is_empty() {
+                    combined.push_str(" — ");
+                }
+                combined.push_str(&part.replace(['\r', '\n'], " "));
+            }
+            let normalized = combined
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !normalized.is_empty() {
+                ctx.found_text = normalized.chars().take(400).collect();
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn find_ahk_error_dialog(target_pid: u32, script_name: &str) -> String {
+        if target_pid == 0 && script_name.trim().is_empty() {
+            return String::new();
+        }
+        let mut ctx = DialogSearch {
+            target_pid,
+            script_name_lower: script_name.trim().to_ascii_lowercase(),
+            found_text: String::new(),
+        };
+        unsafe {
+            EnumWindows(dialog_enum_cb, (&mut ctx as *mut DialogSearch) as isize);
+        }
+        ctx.found_text
     }
 
     fn measure_client_size(hwnd: isize) -> (i32, i32) {
@@ -1305,6 +1429,7 @@ mod native {
         st.orig_client_w = 0;
         st.orig_client_h = 0;
         st.pre_existing_guis.clear();
+        st.script_name.clear();
         st.message.clear();
     }
 
@@ -1338,6 +1463,9 @@ mod native {
                     win_width: 0,
                     win_height: 0,
                     message: format!("Script file not found: {}", explicit_path),
+                    exit_code: None,
+                    error_dialog_text: String::new(),
+                    window_hung: false,
                 };
             }
             let file_text = std::fs::read_to_string(&p).unwrap_or_else(|_| script.clone());
@@ -1360,6 +1488,9 @@ mod native {
                     win_width: 0,
                     win_height: 0,
                     message: format!("Failed to write temp script: {err}"),
+                    exit_code: None,
+                    error_dialog_text: String::new(),
+                    window_hung: false,
                 };
             }
             (temp_path, None, script)
@@ -1376,6 +1507,9 @@ mod native {
                     win_width: 0,
                     win_height: 0,
                     message: msg,
+                    exit_code: None,
+                    error_dialog_text: String::new(),
+                    window_hung: false,
                 };
             }
         };
@@ -1399,6 +1533,9 @@ mod native {
                     win_width: 0,
                     win_height: 0,
                     message: format!("Failed to start AutoHotkey: {err}"),
+                    exit_code: None,
+                    error_dialog_text: String::new(),
+                    window_hung: false,
                 };
             }
         };
@@ -1409,6 +1546,10 @@ mod native {
         st.docked = true;
         st.rect = (x, y, width.max(120), height.max(90));
         st.pre_existing_guis = pre_guis;
+        st.script_name = target_script
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         st.message = "Waiting for script window…".into();
 
         // Give AutoHotkey scripts time to spawn their real AutoHotkeyGUI window
@@ -1436,6 +1577,7 @@ mod native {
             }
         }
 
+        let err_dialog = find_ahk_error_dialog(st.pid, &st.script_name);
         AhkStatus {
             alive: true,
             pid: st.pid,
@@ -1444,6 +1586,9 @@ mod native {
             win_width: st.orig_client_w,
             win_height: st.orig_client_h,
             message: st.message.clone(),
+            exit_code: None,
+            error_dialog_text: err_dialog,
+            window_hung: false,
         }
     }
 
@@ -1506,18 +1651,21 @@ mod native {
                 win_width: 0,
                 win_height: 0,
                 message: String::new(),
+                exit_code: None,
+                error_dialog_text: String::new(),
+                window_hung: false,
             };
         }
 
         let mut hwnd_still_alive = st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0;
-        let child_exited = if let Some(child) = st.child.as_mut() {
+        let (child_exited, exit_code) = if let Some(child) = st.child.as_mut() {
             match child.try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(_) => true,
+                Ok(Some(status)) => (true, status.code()),
+                Ok(None) => (false, None),
+                Err(_) => (true, None),
             }
         } else {
-            true
+            (true, None)
         };
 
         let mut just_attached = false;
@@ -1550,7 +1698,21 @@ mod native {
                 }
             } else {
                 let had_process = st.child.is_some();
+                let err_dialog = find_ahk_error_dialog(st.pid, &st.script_name);
                 stop_locked(&mut st);
+                let msg = if !err_dialog.is_empty() {
+                    "Script error dialog detected".into()
+                } else if let Some(code) = exit_code {
+                    if code != 0 {
+                        format!("Script exited (code {code})")
+                    } else {
+                        "Script exited".into()
+                    }
+                } else if had_process {
+                    "Script exited".into()
+                } else {
+                    String::new()
+                };
                 return AhkStatus {
                     alive: false,
                     pid: 0,
@@ -1558,11 +1720,10 @@ mod native {
                     has_window: false,
                     win_width: 0,
                     win_height: 0,
-                    message: if had_process {
-                        "Script exited".into()
-                    } else {
-                        String::new()
-                    },
+                    message: msg,
+                    exit_code,
+                    error_dialog_text: err_dialog,
+                    window_hung: false,
                 };
             }
         }
@@ -1603,14 +1764,21 @@ mod native {
             }
         }
 
+        let has_win = st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0;
+        let window_hung = has_win && unsafe { IsHungAppWindow(st.hwnd) != 0 };
+        let error_dialog_text = find_ahk_error_dialog(st.pid, &st.script_name);
+
         AhkStatus {
             alive: true,
             pid: st.pid,
             docked: st.docked,
-            has_window: st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0,
+            has_window: has_win,
             win_width: st.orig_client_w,
             win_height: st.orig_client_h,
             message: st.message.clone(),
+            exit_code: None,
+            error_dialog_text,
+            window_hung,
         }
     }
 
@@ -1655,6 +1823,9 @@ mod native {
             win_width: 0,
             win_height: 0,
             message: "AutoHotkey docking is available on Windows only.".into(),
+            exit_code: None,
+            error_dialog_text: String::new(),
+            window_hung: false,
         }
     }
     pub fn move_ahk_dock(_x: i32, _y: i32, _width: i32, _height: i32) {}
@@ -1676,6 +1847,9 @@ mod native {
             win_width: 0,
             win_height: 0,
             message: String::new(),
+            exit_code: None,
+            error_dialog_text: String::new(),
+            window_hung: false,
         }
     }
     pub fn stop_ahk() {}

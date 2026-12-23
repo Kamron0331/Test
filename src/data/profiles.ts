@@ -5,6 +5,7 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_CUSTOM_STYLE,
   DEFAULT_UI_LAYOUT,
+  DEFAULT_WATCHDOG_CONFIG,
   KeySectionId,
   Profile,
   ProfileStore,
@@ -13,6 +14,7 @@ import {
   StyleColorKey,
   TabId,
   UiLayoutConfig,
+  WatchdogConfig,
 } from '../types/spammer';
 
 export const PROFILES_KEY = 'expietask_profiles_v1';
@@ -183,6 +185,47 @@ function sanitizeLayout(raw: unknown): UiLayoutConfig {
   };
 }
 
+function sanitizeWatchdog(raw: unknown): WatchdogConfig {
+  const w = (raw && typeof raw === 'object' ? raw : {}) as Partial<WatchdogConfig>;
+  const clampNum = (val: unknown, fallback: number, min: number, max: number) =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? Math.max(min, Math.min(max, Math.round(val)))
+      : fallback;
+  const hb = w.heartbeatMins;
+  const heartbeatMins: WatchdogConfig['heartbeatMins'] =
+    hb === 30 || hb === 60 || hb === 120 ? hb : 0;
+  return {
+    enabled: typeof w.enabled === 'boolean' ? w.enabled : DEFAULT_WATCHDOG_CONFIG.enabled,
+    autoRestartOnCrash:
+      typeof w.autoRestartOnCrash === 'boolean'
+        ? w.autoRestartOnCrash
+        : DEFAULT_WATCHDOG_CONFIG.autoRestartOnCrash,
+    autoRestartOnFreeze:
+      typeof w.autoRestartOnFreeze === 'boolean'
+        ? w.autoRestartOnFreeze
+        : DEFAULT_WATCHDOG_CONFIG.autoRestartOnFreeze,
+    freezeTimeoutSec: clampNum(w.freezeTimeoutSec, DEFAULT_WATCHDOG_CONFIG.freezeTimeoutSec, 5, 300),
+    cooldownSec: clampNum(w.cooldownSec, DEFAULT_WATCHDOG_CONFIG.cooldownSec, 1, 120),
+    maxRestarts: clampNum(w.maxRestarts, DEFAULT_WATCHDOG_CONFIG.maxRestarts, 0, 100),
+    webhookUrl: typeof w.webhookUrl === 'string' ? w.webhookUrl.trim().slice(0, 300) : '',
+    alertOnCrash:
+      typeof w.alertOnCrash === 'boolean' ? w.alertOnCrash : DEFAULT_WATCHDOG_CONFIG.alertOnCrash,
+    alertOnRestart:
+      typeof w.alertOnRestart === 'boolean'
+        ? w.alertOnRestart
+        : DEFAULT_WATCHDOG_CONFIG.alertOnRestart,
+    alertOnMaxRestarts:
+      typeof w.alertOnMaxRestarts === 'boolean'
+        ? w.alertOnMaxRestarts
+        : DEFAULT_WATCHDOG_CONFIG.alertOnMaxRestarts,
+    alertOnManual:
+      typeof w.alertOnManual === 'boolean'
+        ? w.alertOnManual
+        : DEFAULT_WATCHDOG_CONFIG.alertOnManual,
+    heartbeatMins,
+  };
+}
+
 function sanitizeConfig(raw: unknown): SpammerConfig {
   const p = (raw && typeof raw === 'object' ? raw : {}) as Partial<SpammerConfig> & {bgMode?: string};
   const bgFit = p.bgFit === 'contain' || p.bgFit === 'fill' ? p.bgFit : 'cover';
@@ -204,6 +247,7 @@ function sanitizeConfig(raw: unknown): SpammerConfig {
     bgBlurPx,
     fontWeight,
     modifiers: {...DEFAULT_CONFIG.modifiers, ...(p.modifiers || {})},
+    watchdog: sanitizeWatchdog(p.watchdog),
     uiLayout: sanitizeLayout(p.uiLayout),
   };
 }
@@ -212,6 +256,7 @@ export function cloneConfig(c: SpammerConfig): SpammerConfig {
   return {
     ...c,
     modifiers: {...c.modifiers},
+    watchdog: {...DEFAULT_WATCHDOG_CONFIG, ...(c.watchdog || {})},
     uiLayout: {
       ...c.uiLayout,
       tabOrder: c.uiLayout.tabOrder.slice(),

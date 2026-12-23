@@ -29,7 +29,13 @@ import {
   updateNativeAhkDockRect,
 } from '../desktop/bridge';
 import {generateAhkScript, triggerFileDownload} from '../generators/windowsGenerators';
-import {SpammerConfig} from '../types/spammer';
+import {DEFAULT_WATCHDOG_CONFIG, SpammerConfig, WatchdogConfig} from '../types/spammer';
+import {
+  DiscordEmbedField,
+  formatSessionDuration,
+  sendDiscordWebhook,
+} from '../utils/discordWebhook';
+import {WatchdogLogEntry, WatchdogLogLevel, WatchdogTab} from './WatchdogTab';
 
 export interface NativeMonitorFrame {
   width: number;
@@ -46,12 +52,25 @@ interface AhkPanelProps {
   onNativeFrameChange?: (frame: NativeMonitorFrame | null) => void;
 }
 
-type DetailsTab = 'code' | 'hotkeys' | 'inspect' | 'ahkPath';
+type DetailsTab = 'code' | 'hotkeys' | 'inspect' | 'ahkPath' | 'watchdog';
+
+const DISCORD_COLORS = {
+  crash: 0xe11d48,
+  restart: 0x10b981,
+  cap: 0xd97706,
+  info: 0xe58ea7,
+};
+
+const WEBHOOK_THROTTLE_MS = 3000;
+const MAX_WATCHDOG_LOGS = 20;
 
 function formatElapsed(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return formatSessionDuration(sec);
+}
+
+function nowLogTime(): string {
+  const d = new Date();
+  return d.toTimeString().slice(0, 8);
 }
 
 function fitNativeCssSize(physW: number, physH: number): {width: number; height: number} | null {
@@ -80,22 +99,71 @@ export function AhkPanel({
   const monitorGlassRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<number | null>(null);
   const noteTimerRef = useRef<number | null>(null);
+  const cooldownTimerRef = useRef<number | null>(null);
+  const logIdRef = useRef(1);
 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [detailsTab, setDetailsTab] = useState<DetailsTab>('code');
   const [docked, setDocked] = useState(true);
   const [simState, setSimState] = useState<'idle' | 'running' | 'paused'>('idle');
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [sessionSec, setSessionSec] = useState(0);
   const [copied, setCopied] = useState(false);
   const [statusNote, setStatusNote] = useState('');
   const [nativeHasWindow, setNativeHasWindow] = useState(false);
   const [nativePid, setNativePid] = useState(0);
   const [nativeSize, setNativeSize] = useState<{width: number; height: number} | null>(null);
 
+  // Watchdog runtime state
+  const [restartCount, setRestartCount] = useState(0);
+  const [cooldownLeftSec, setCooldownLeftSec] = useState<number | null>(null);
+  const [maxRestartsReached, setMaxRestartsReached] = useState(false);
+  const [watchdogLogs, setWatchdogLogs] = useState<WatchdogLogEntry[]>([]);
+
+  const watchdog = useMemo<WatchdogConfig>(
+    () => ({...DEFAULT_WATCHDOG_CONFIG, ...(config.watchdog || {})}),
+    [config.watchdog]
+  );
+
   const deferredScript = useDeferredValue(config.ahkScript);
   const parsed = useMemo(() => parseAhkScript(deferredScript), [deferredScript]);
   const displayTitle =
     parsed.guiTitle || (scriptName ? scriptName.replace(/\.(ahk|txt)$/i, '') : 'Macro Window');
+
+  // Mutable refs so polling/timer callbacks always read fresh state without restarting intervals
+  const watchdogRef = useRef(watchdog);
+  const configRef = useRef(config);
+  const displayTitleRef = useRef(displayTitle);
+  const intentionalStopRef = useRef(true);
+  const sessionStartMsRef = useRef<number | null>(null);
+  const restartCountRef = useRef(0);
+  const freezeStartMsRef = useRef<number | null>(null);
+  const lastWebhookAtRef = useRef(0);
+  const lastHeartbeatAtRef = useRef(0);
+  const lastErrorDialogRef = useRef('');
+  const handlingFailureRef = useRef(false);
+
+  useEffect(() => {
+    watchdogRef.current = watchdog;
+  }, [watchdog]);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    displayTitleRef.current = displayTitle;
+  }, [displayTitle]);
+
+  const appendLog = useCallback((level: WatchdogLogLevel, text: string) => {
+    const entry: WatchdogLogEntry = {
+      id: logIdRef.current++,
+      time: nowLogTime(),
+      level,
+      text,
+    };
+    setWatchdogLogs((prev) => [entry, ...prev].slice(0, MAX_WATCHDOG_LOGS));
+  }, []);
 
   const flashNote = useCallback((msg: string, ms = 2400) => {
     setStatusNote(msg);
@@ -107,11 +175,20 @@ export function AhkPanel({
     }
   }, []);
 
+  const clearCooldown = useCallback(() => {
+    if (cooldownTimerRef.current !== null) {
+      window.clearInterval(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+    setCooldownLeftSec(null);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (noteTimerRef.current !== null) window.clearTimeout(noteTimerRef.current);
+      clearCooldown();
     };
-  }, []);
+  }, [clearCooldown]);
 
   useEffect(() => {
     onExpandedChange?.(true);
@@ -159,21 +236,243 @@ export function AhkPanel({
     stopTimer();
     timerRef.current = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
+      if (sessionStartMsRef.current !== null) {
+        setSessionSec(Math.floor((Date.now() - sessionStartMsRef.current) / 1000));
+      }
     }, 1000);
   }, [stopTimer]);
 
   useEffect(() => stopTimer, [stopTimer]);
 
-  const resetNativeState = useCallback(() => {
-    stopTimer();
-    setSimState('idle');
+  const resetNativeState = useCallback(
+    (preserveSession = false) => {
+      stopTimer();
+      setSimState('idle');
+      setNativeHasWindow(false);
+      setNativePid(0);
+      setNativeSize(null);
+      setElapsedSec(0);
+      freezeStartMsRef.current = null;
+      if (!preserveSession) {
+        sessionStartMsRef.current = null;
+        setSessionSec(0);
+      }
+    },
+    [stopTimer]
+  );
+
+  const markIntentionalStop = useCallback(() => {
+    intentionalStopRef.current = true;
+    handlingFailureRef.current = false;
+    freezeStartMsRef.current = null;
+    clearCooldown();
+    setMaxRestartsReached(false);
+  }, [clearCooldown]);
+
+  const sendAlert = useCallback(
+    async (
+      title: string,
+      description: string,
+      color: number,
+      fields: DiscordEmbedField[] = [],
+      bypassThrottle = false
+    ): Promise<{ok: boolean; message: string}> => {
+      const wd = watchdogRef.current;
+      if (!wd.webhookUrl.trim()) {
+        return {ok: false, message: 'No Discord webhook URL set'};
+      }
+      const now = Date.now();
+      if (!bypassThrottle && now - lastWebhookAtRef.current < WEBHOOK_THROTTLE_MS) {
+        appendLog('warn', `Skipped Discord alert (throttled): ${title}`);
+        return {ok: false, message: 'Throttled'};
+      }
+      lastWebhookAtRef.current = now;
+      const res = await sendDiscordWebhook(wd.webhookUrl, {
+        title,
+        description,
+        color,
+        fields,
+        footer: `ExpieTask · ${displayTitleRef.current}`,
+      });
+      if (res.ok) {
+        appendLog('ok', `Discord: ${title}`);
+      } else {
+        appendLog('error', `Discord failed: ${res.message}`);
+      }
+      return res;
+    },
+    [appendLog]
+  );
+
+  const getCurrentUptimeText = useCallback(() => {
+    if (sessionStartMsRef.current === null) return '00:00';
+    return formatSessionDuration((Date.now() - sessionStartMsRef.current) / 1000);
+  }, []);
+
+  const handleUnexpectedFailureRef = useRef<
+    (kind: 'exit' | 'freeze', reason: string, detail?: string) => void
+  >(() => {});
+
+  const performAutoRelaunch = useCallback(async () => {
+    if (intentionalStopRef.current) {
+      handlingFailureRef.current = false;
+      return;
+    }
+    const wd = watchdogRef.current;
+    const cfg = configRef.current;
+    const nextCount = restartCountRef.current + 1;
+    restartCountRef.current = nextCount;
+    setRestartCount(nextCount);
+    setDocked(true);
     setNativeHasWindow(false);
-    setNativePid(0);
     setNativeSize(null);
     setElapsedSec(0);
-  }, [stopTimer]);
+    lastErrorDialogRef.current = '';
+    freezeStartMsRef.current = null;
+    setStatusNote(`Watchdog restarting (#${nextCount})…`);
 
-  // Poll the running AutoHotkey process and capture its real window dimensions
+    const st = await launchNativeAhk(
+      cfg.ahkScript,
+      cfg.ahkExePath,
+      getDockRect(),
+      cfg.ahkScriptPath || ''
+    );
+
+    if (intentionalStopRef.current) {
+      await stopNativeAhk();
+      resetNativeState(false);
+      handlingFailureRef.current = false;
+      return;
+    }
+
+    if (st && st.alive) {
+      setSimState('running');
+      setNativeHasWindow(st.hasWindow);
+      setNativePid(st.pid);
+      if (st.hasWindow && st.winWidth >= 80 && st.winHeight >= 60) {
+        setNativeSize(fitNativeCssSize(st.winWidth, st.winHeight));
+      }
+      startTimer();
+      lastHeartbeatAtRef.current = Date.now();
+      handlingFailureRef.current = false;
+      setStatusNote(`Restarted by watchdog (#${nextCount})`);
+      appendLog('ok', `Restart #${nextCount} launched (PID ${st.pid})`);
+      if (wd.alertOnRestart) {
+        void sendAlert(
+          'Macro auto-restarted',
+          `${displayTitleRef.current} is back up after an unexpected stop.`,
+          DISCORD_COLORS.restart,
+          [
+            {
+              name: 'Restart',
+              value: wd.maxRestarts > 0 ? `${nextCount} / ${wd.maxRestarts}` : `${nextCount}`,
+              inline: true,
+            },
+            {name: 'Session uptime', value: getCurrentUptimeText(), inline: true},
+          ]
+        );
+      }
+    } else {
+      resetNativeState(true);
+      handlingFailureRef.current = false;
+      const errMsg = st?.message || 'AutoHotkey failed to relaunch';
+      appendLog('error', `Restart #${nextCount} failed: ${errMsg}`);
+      handleUnexpectedFailureRef.current('exit', 'Relaunch failed', errMsg);
+    }
+  }, [appendLog, getCurrentUptimeText, getDockRect, resetNativeState, sendAlert, startTimer]);
+
+  const handleUnexpectedFailure = useCallback(
+    (kind: 'exit' | 'freeze', reason: string, detail = '') => {
+      if (intentionalStopRef.current || handlingFailureRef.current) return;
+      const wd = watchdogRef.current;
+      if (!wd.enabled) return;
+
+      handlingFailureRef.current = true;
+      clearCooldown();
+
+      const capHit = wd.maxRestarts > 0 && restartCountRef.current >= wd.maxRestarts;
+      const shouldRestart =
+        !capHit && (kind === 'freeze' ? wd.autoRestartOnFreeze : wd.autoRestartOnCrash);
+
+      const fields: DiscordEmbedField[] = [
+        {name: 'Reason', value: reason, inline: true},
+        {name: 'Session uptime', value: getCurrentUptimeText(), inline: true},
+        {
+          name: 'Restarts',
+          value:
+            wd.maxRestarts > 0
+              ? `${restartCountRef.current} / ${wd.maxRestarts}`
+              : `${restartCountRef.current}`,
+          inline: true,
+        },
+      ];
+      if (detail) {
+        fields.push({name: 'Details', value: detail.slice(0, 450), inline: false});
+      }
+
+      if (capHit) {
+        setMaxRestartsReached(true);
+        handlingFailureRef.current = false;
+        const msg = `Stopped — max restarts reached (${restartCountRef.current}/${wd.maxRestarts})`;
+        setStatusNote(msg);
+        appendLog('error', msg);
+        if (wd.alertOnMaxRestarts) {
+          void sendAlert(
+            'Watchdog stopped (max restarts)',
+            `${displayTitleRef.current} hit the configured restart limit and will stay stopped.`,
+            DISCORD_COLORS.cap,
+            fields
+          );
+        }
+        return;
+      }
+
+      if (wd.alertOnCrash) {
+        void sendAlert(
+          kind === 'freeze' ? 'Macro window froze' : 'Macro exited unexpectedly',
+          shouldRestart
+            ? `${displayTitleRef.current} stopped. Auto-restart in ${wd.cooldownSec}s.`
+            : `${displayTitleRef.current} stopped. Auto-restart is disabled.`,
+          DISCORD_COLORS.crash,
+          fields
+        );
+      }
+
+      if (!shouldRestart) {
+        handlingFailureRef.current = false;
+        setStatusNote(`Watchdog: ${reason}`);
+        return;
+      }
+
+      let left = Math.max(1, wd.cooldownSec);
+      setCooldownLeftSec(left);
+      setStatusNote(`Restarting in ${left}s… (Stop to cancel)`);
+      appendLog('warn', `Auto-restart queued in ${left}s (${reason})`);
+
+      cooldownTimerRef.current = window.setInterval(() => {
+        if (intentionalStopRef.current) {
+          clearCooldown();
+          handlingFailureRef.current = false;
+          return;
+        }
+        left -= 1;
+        if (left <= 0) {
+          clearCooldown();
+          void performAutoRelaunch();
+        } else {
+          setCooldownLeftSec(left);
+          setStatusNote(`Restarting in ${left}s… (Stop to cancel)`);
+        }
+      }, 1000);
+    },
+    [appendLog, clearCooldown, getCurrentUptimeText, performAutoRelaunch, sendAlert]
+  );
+
+  useEffect(() => {
+    handleUnexpectedFailureRef.current = handleUnexpectedFailure;
+  }, [handleUnexpectedFailure]);
+
+  // Poll the running AutoHotkey process and capture its real window dimensions + watchdog signals
   useEffect(() => {
     if (!inDesktop || simState === 'idle') return;
     let inFlight = false;
@@ -195,8 +494,70 @@ export function AhkPanel({
           }
         }
         if (st.message) setStatusNote(st.message);
+
+        const wd = watchdogRef.current;
+        const errDialog = (st.errorDialogText || '').trim();
+        const isNewDialog = Boolean(errDialog && errDialog !== lastErrorDialogRef.current);
+        if (isNewDialog) {
+          lastErrorDialogRef.current = errDialog;
+          if (wd.enabled) {
+            appendLog('error', `Error dialog: ${errDialog.slice(0, 120)}`);
+          }
+          // If process is still open waiting on an AHK error dialog, alert immediately without duplicating exit alerts
+          if (st.alive && wd.enabled && wd.alertOnCrash && !intentionalStopRef.current) {
+            void sendAlert(
+              'AutoHotkey error dialog',
+              `${displayTitleRef.current} raised an error dialog and may be waiting for input.`,
+              DISCORD_COLORS.crash,
+              [
+                {name: 'Dialog text', value: errDialog.slice(0, 450), inline: false},
+                {name: 'Session uptime', value: getCurrentUptimeText(), inline: true},
+              ]
+            );
+          }
+        }
+
+        // Freeze detection while alive
+        if (st.alive && st.hasWindow && wd.enabled && !intentionalStopRef.current) {
+          if (st.windowHung) {
+            if (freezeStartMsRef.current === null) {
+              freezeStartMsRef.current = Date.now();
+              appendLog('warn', 'Window stopped responding…');
+            } else {
+              const hungSec = (Date.now() - freezeStartMsRef.current) / 1000;
+              if (hungSec >= wd.freezeTimeoutSec && wd.autoRestartOnFreeze) {
+                freezeStartMsRef.current = null;
+                appendLog('error', `Window frozen for ${Math.round(hungSec)}s — restarting`);
+                await stopNativeAhk();
+                resetNativeState(true);
+                handleUnexpectedFailureRef.current(
+                  'freeze',
+                  `Window frozen (${Math.round(hungSec)}s)`,
+                  errDialog
+                );
+                return;
+              }
+            }
+          } else {
+            freezeStartMsRef.current = null;
+          }
+        } else if (!st.windowHung) {
+          freezeStartMsRef.current = null;
+        }
+
         if (!st.alive) {
-          resetNativeState();
+          const wasIntentional = intentionalStopRef.current;
+          resetNativeState(wd.enabled && !wasIntentional);
+          if (wd.enabled && !wasIntentional) {
+            const exitCode = typeof st.exitCode === 'number' ? st.exitCode : null;
+            const reason = errDialog
+              ? 'Error dialog / crash'
+              : exitCode !== null && exitCode !== 0
+                ? `Exit code ${exitCode}`
+                : 'Process exited';
+            appendLog('error', `${reason}${errDialog ? ` — ${errDialog.slice(0, 90)}` : ''}`);
+            handleUnexpectedFailureRef.current('exit', reason, errDialog);
+          }
         }
       } finally {
         inFlight = false;
@@ -206,7 +567,32 @@ export function AhkPanel({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [inDesktop, simState, resetNativeState]);
+  }, [inDesktop, simState, resetNativeState, appendLog, sendAlert, getCurrentUptimeText]);
+
+  // Periodic Discord heartbeat while running
+  useEffect(() => {
+    if (!inDesktop || simState !== 'running' || !watchdog.enabled || watchdog.heartbeatMins <= 0) {
+      return;
+    }
+    const intervalMs = watchdog.heartbeatMins * 60_000;
+    const id = window.setInterval(() => {
+      if (intentionalStopRef.current) return;
+      const now = Date.now();
+      if (now - lastHeartbeatAtRef.current >= intervalMs) {
+        lastHeartbeatAtRef.current = now;
+        void sendAlert(
+          'Watchdog heartbeat',
+          `${displayTitleRef.current} is still running smoothly.`,
+          DISCORD_COLORS.info,
+          [
+            {name: 'Session uptime', value: getCurrentUptimeText(), inline: true},
+            {name: 'Restarts', value: `${restartCountRef.current}`, inline: true},
+          ]
+        );
+      }
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [inDesktop, simState, watchdog.enabled, watchdog.heartbeatMins, sendAlert, getCurrentUptimeText]);
 
   // Keep the embedded real Win32 AHK HWND locked 1:1 to the viewport frame (deduplicated)
   useEffect(() => {
@@ -251,10 +637,11 @@ export function AhkPanel({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
+      markIntentionalStop();
       onPatch({ahkScript: String(reader.result || '')});
       onScriptNameChange?.(file.name);
       if (inDesktop) void stopNativeAhk();
-      resetNativeState();
+      resetNativeState(false);
       setDocked(true);
       setDetailsOpen(false);
       flashNote(`Loaded ${file.name}`, 2400);
@@ -267,6 +654,18 @@ export function AhkPanel({
     async (id: AhkActionKind, label: string) => {
       if (inDesktop) {
         if (id === 'run' || id === 'reload') {
+          clearCooldown();
+          handlingFailureRef.current = false;
+          intentionalStopRef.current = false;
+          setMaxRestartsReached(false);
+          restartCountRef.current = 0;
+          setRestartCount(0);
+          sessionStartMsRef.current = Date.now();
+          lastHeartbeatAtRef.current = Date.now();
+          lastErrorDialogRef.current = '';
+          freezeStartMsRef.current = null;
+          setSessionSec(0);
+
           if (id === 'reload') await stopNativeAhk();
           setDocked(true);
           setNativeHasWindow(false);
@@ -288,26 +687,101 @@ export function AhkPanel({
             }
             startTimer();
             setStatusNote(st.message || `${label} running`);
+            if (watchdogRef.current.enabled) {
+              appendLog('info', `Session started (PID ${st.pid})`);
+              if (watchdogRef.current.alertOnManual) {
+                void sendAlert(
+                  'Macro started',
+                  `${displayTitleRef.current} was started manually.`,
+                  DISCORD_COLORS.info,
+                  [{name: 'PID', value: `${st.pid}`, inline: true}]
+                );
+              }
+            }
           } else {
-            resetNativeState();
-            setStatusNote(
-              st?.message || 'Could not launch AutoHotkey. Install AHK v2/v1 or set its path in Details.'
-            );
+            resetNativeState(false);
+            const msg =
+              st?.message || 'Could not launch AutoHotkey. Install AHK v2/v1 or set its path in Details.';
+            setStatusNote(msg);
+            if (watchdogRef.current.enabled) {
+              appendLog('error', `Launch failed: ${msg}`);
+            }
           }
         } else if (id === 'pause' || id === 'suspend') {
           flashNote('Use the script hotkey inside the docked window to pause/suspend.', 2600);
         } else {
+          const hadActive = simState !== 'idle' || cooldownLeftSec !== null;
+          const prevUptime = getCurrentUptimeText();
+          markIntentionalStop();
           await stopNativeAhk();
-          resetNativeState();
+          resetNativeState(false);
           flashNote('Stopped', 1600);
+          if (watchdogRef.current.enabled && hadActive) {
+            appendLog('info', 'Stopped by user');
+            if (watchdogRef.current.alertOnManual) {
+              void sendAlert(
+                'Macro stopped manually',
+                `${displayTitleRef.current} was stopped by the user.`,
+                DISCORD_COLORS.info,
+                [
+                  {name: 'Session uptime', value: prevUptime, inline: true},
+                  {name: 'Restarts', value: `${restartCountRef.current}`, inline: true},
+                ]
+              );
+            }
+          }
         }
         return;
       }
 
       flashNote('Open in the Windows desktop app to launch the real AutoHotkey window.', 3200);
     },
-    [inDesktop, config.ahkScript, config.ahkExePath, config.ahkScriptPath, getDockRect, startTimer, resetNativeState, flashNote]
+    [
+      inDesktop,
+      config.ahkScript,
+      config.ahkExePath,
+      config.ahkScriptPath,
+      getDockRect,
+      startTimer,
+      resetNativeState,
+      flashNote,
+      clearCooldown,
+      markIntentionalStop,
+      appendLog,
+      sendAlert,
+      simState,
+      cooldownLeftSec,
+      getCurrentUptimeText,
+    ]
   );
+
+  const handleWatchdogChange = useCallback(
+    (patch: Partial<WatchdogConfig>) => {
+      onPatch({watchdog: {...watchdogRef.current, ...patch}});
+    },
+    [onPatch]
+  );
+
+  const handleTestPing = useCallback(async () => {
+    return sendAlert(
+      'Watchdog test ping',
+      `Discord alerts are connected for ${displayTitleRef.current}.`,
+      DISCORD_COLORS.info,
+      [
+        {
+          name: 'Status',
+          value: simState === 'running' ? 'Running' : 'Idle',
+          inline: true,
+        },
+        {
+          name: 'Auto-restart',
+          value: watchdogRef.current.autoRestartOnCrash ? 'On' : 'Off',
+          inline: true,
+        },
+      ],
+      true
+    );
+  }, [sendAlert, simState]);
 
   const handleCopyReport = async () => {
     const report = buildAhkInspectorReport(config.ahkScript, parsed);
@@ -329,6 +803,14 @@ export function AhkPanel({
 
   const isNativeFitted = Boolean(inDesktop && docked && simState !== 'idle' && nativeHasWindow && nativeSize);
 
+  const watchdogHeaderLabel = watchdog.enabled
+    ? cooldownLeftSec !== null
+      ? `Restarting in ${cooldownLeftSec}s…`
+      : maxRestartsReached
+        ? 'Watchdog · stopped (max restarts)'
+        : `Watchdog · ${restartCount} ${restartCount === 1 ? 'restart' : 'restarts'} · ${formatSessionDuration(sessionSec || elapsedSec)}`
+    : null;
+
   return (
     <div className="space-y-3 text-xs">
       {/* Top bar */}
@@ -339,8 +821,9 @@ export function AhkPanel({
             onChange={(e) => {
               const s = AHK_SAMPLES.find((item) => item.id === e.target.value);
               if (!s) return;
+              markIntentionalStop();
               if (inDesktop) void stopNativeAhk();
-              resetNativeState();
+              resetNativeState(false);
               setDocked(true);
               onPatch({ahkScript: s.code});
               onScriptNameChange?.(`${s.label}.ahk`);
@@ -377,7 +860,7 @@ export function AhkPanel({
           </button>
 
           {statusNote && (
-            <span className="hidden max-w-[220px] truncate text-[10.5px] text-zinc-400 sm:inline">
+            <span className="hidden max-w-[240px] truncate text-[10.5px] text-zinc-400 sm:inline">
               {statusNote}
             </span>
           )}
@@ -434,9 +917,24 @@ export function AhkPanel({
           style={isNativeFitted && nativeSize ? {width: `${nativeSize.width + 2}px`, maxWidth: '100%'} : {width: '100%'}}
         >
           <div className="flex h-7 items-center justify-between gap-2 bg-[#141417] px-2.5">
-            <span className="truncate text-[11px] font-medium text-zinc-300">
-              {displayTitle}
-            </span>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-[11px] font-medium text-zinc-300">
+                {displayTitle}
+              </span>
+              {watchdogHeaderLabel && (
+                <span
+                  className={`hidden truncate font-mono text-[10px] tabular-nums sm:inline ${
+                    cooldownLeftSec !== null
+                      ? 'text-amber-300'
+                      : maxRestartsReached
+                        ? 'text-rose-400'
+                        : 'text-zinc-500'
+                  }`}
+                >
+                  {watchdogHeaderLabel}
+                </span>
+              )}
+            </div>
             <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500 tabular-nums">
               {isNativeFitted && nativeSize && (
                 <span>{nativeSize.width} × {nativeSize.height}</span>
@@ -546,20 +1044,21 @@ export function AhkPanel({
       {/* Collapsible Details Drawer */}
       {detailsOpen && (
         <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
-          <div className="ex-seg-track grid grid-cols-4 gap-0.5 rounded-xl p-1 text-[11px]">
+          <div className="ex-seg-track grid grid-cols-5 gap-0.5 rounded-xl p-1 text-[11px]">
             {(
               [
-                {id: 'code', label: 'Script code'},
+                {id: 'code', label: 'Code'},
                 {id: 'hotkeys', label: `Hotkeys · ${parsed.hotkeys.length}`},
-                {id: 'inspect', label: 'Check script'},
-                {id: 'ahkPath', label: 'AHK path'},
+                {id: 'inspect', label: 'Check'},
+                {id: 'ahkPath', label: 'Path'},
+                {id: 'watchdog', label: 'Watchdog'},
               ] as {id: DetailsTab; label: string}[]
             ).map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setDetailsTab(item.id)}
-                className={`h-7 rounded-lg font-medium transition-all whitespace-nowrap ${
+                className={`h-7 rounded-lg px-1 font-medium transition-all whitespace-nowrap ${
                   detailsTab === item.id ? 'ex-seg-active' : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
@@ -580,8 +1079,9 @@ export function AhkPanel({
               <button
                 type="button"
                 onClick={() => {
+                  markIntentionalStop();
                   if (inDesktop) void stopNativeAhk();
-                  resetNativeState();
+                  resetNativeState(false);
                   onPatch({ahkScript: generateAhkScript(config)});
                   onScriptNameChange?.('generated.ahk');
                   flashNote('Created script from Clicker / Keys', 2200);
@@ -680,6 +1180,16 @@ export function AhkPanel({
                 />
               </label>
             </div>
+          )}
+
+          {detailsTab === 'watchdog' && (
+            <WatchdogTab
+              watchdog={watchdog}
+              logs={watchdogLogs}
+              onChange={handleWatchdogChange}
+              onTestPing={handleTestPing}
+              onClearLogs={() => setWatchdogLogs([])}
+            />
           )}
         </div>
       )}

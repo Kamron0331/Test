@@ -1,5 +1,5 @@
 import {ArrowLeft, ChevronDown, Minus, Pin, PinOff, SlidersHorizontal, X} from 'lucide-react';
-import {CSSProperties, ReactNode, useEffect, useMemo, useRef, useState} from 'react';
+import {CSSProperties, ReactNode, useEffect, useMemo, useState} from 'react';
 import {AhkPanel, NativeMonitorFrame} from './components/AhkPanel';
 import {CustomizeStudio} from './components/CustomizeStudio';
 import {KeyCaptureControl} from './components/KeyCaptureControl';
@@ -60,10 +60,6 @@ export default function App() {
   const [advancedKeys, setAdvancedKeys] = useState(false);
   const [hexDraft, setHexDraft] = useState('');
   const [hexErr, setHexErr] = useState(false);
-  const [eggQuip, setEggQuip] = useState('');
-  const [eggMode, setEggMode] = useState(false);
-  const titleTapRef = useRef({count: 0, lastAt: 0, quipIdx: 0});
-  const eggTimerRef = useRef<number | null>(null);
   const inDesktop = isDesktopApp();
 
   const activeProfile = store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
@@ -250,81 +246,6 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [ahkOpen, layout.editHotkeyVk]);
-
-  // Hidden Konami code easter egg (toggles subtle cool-blue stealth accent)
-  useEffect(() => {
-    const seq = [
-      'ArrowUp',
-      'ArrowUp',
-      'ArrowDown',
-      'ArrowDown',
-      'ArrowLeft',
-      'ArrowRight',
-      'ArrowLeft',
-      'ArrowRight',
-      'b',
-      'a',
-    ];
-    let idx = 0;
-    const showQuip = (msg: string) => {
-      setEggQuip(msg);
-      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
-      eggTimerRef.current = window.setTimeout(() => {
-        eggTimerRef.current = null;
-        setEggQuip('');
-      }, 2800);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      const expected = seq[idx];
-      const match =
-        expected.length === 1 ? e.key.toLowerCase() === expected : e.key === expected;
-      if (match) {
-        idx += 1;
-        if (idx === seq.length) {
-          idx = 0;
-          setEggMode((m) => {
-            const next = !m;
-            showQuip(next ? 'stealth mode on' : 'back to normal');
-            return next;
-          });
-        }
-      } else {
-        idx = e.key === seq[0] ? 1 : 0;
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
-    };
-  }, []);
-
-  const handleTitleTap = () => {
-    const now = performance.now();
-    const state = titleTapRef.current;
-    state.count = now - state.lastAt < 900 ? state.count + 1 : 1;
-    state.lastAt = now;
-    if (state.count >= 7) {
-      state.count = 0;
-      const quips = [
-        'still not vibecoded',
-        'certified smooth',
-        'hydration check',
-        'zero neon slop',
-        'touch grass soon',
-      ];
-      const msg = quips[state.quipIdx % quips.length];
-      state.quipIdx += 1;
-      setEggQuip(msg);
-      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
-      eggTimerRef.current = window.setTimeout(() => {
-        eggTimerRef.current = null;
-        setEggQuip('');
-      }, 2800);
-    }
-  };
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -981,7 +902,6 @@ export default function App() {
       <main
         data-theme={isLightTheme ? 'light' : 'dark'}
         data-box={layout.boxStyle || 'crisp'}
-        data-egg={eggMode ? 'stealth' : undefined}
         className={`ex-theme-shell relative w-full overflow-hidden ${
           inDesktop ? 'min-h-screen shadow-none' : ''
         }`}
@@ -1063,17 +983,9 @@ export default function App() {
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </button>
                   )}
-                  <h1
-                    onClick={handleTitleTap}
-                    className="ex-title truncate font-semibold tracking-tight select-none"
-                  >
+                  <h1 className="ex-title truncate font-semibold tracking-tight select-none pointer-events-none">
                     {ahkOpen && ahkScriptName ? ahkScriptName.replace(/\.(ahk|txt)$/i, '') : layout.appTitle}
                   </h1>
-                  {eggQuip && (
-                    <span className="shrink-0 text-[10.5px] font-medium text-zinc-500">
-                      · {eggQuip}
-                    </span>
-                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
