@@ -50,6 +50,14 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
+  html[data-desktop='true'],
+  html[data-desktop='true'] body,
+  html[data-desktop='true'] #root {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden;
+  }
+
   button,
   input,
   select,

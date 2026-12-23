@@ -50,6 +50,33 @@ export async function resizeNativeWindow(width: number, height: number): Promise
   }
 }
 
+export async function minimizeNativeWindow(): Promise<void> {
+  if (!isDesktopApp()) return;
+  try {
+    await tauriInvoke('minimize_window');
+  } catch {
+    // Ignore outside desktop shell
+  }
+}
+
+export async function closeNativeWindow(): Promise<void> {
+  if (!isDesktopApp()) return;
+  try {
+    await tauriInvoke('close_window');
+  } catch {
+    // Ignore outside desktop shell
+  }
+}
+
+export async function startNativeDrag(): Promise<void> {
+  if (!isDesktopApp()) return;
+  try {
+    await tauriInvoke('start_dragging');
+  } catch {
+    // Ignore outside desktop shell
+  }
+}
+
 export interface NativeEngineStatus {
   running: boolean;
   count: number;

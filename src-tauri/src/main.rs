@@ -69,8 +69,11 @@ mod native {
     const FLAG_MOD_ALT: u32 = 1 << 6;
     const FLAG_MOD_WIN: u32 = 1 << 7;
 
+    use std::collections::HashSet;
+
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
+    const GWLP_HWNDPARENT: i32 = -8;
     const WS_CHILD: isize = 0x4000_0000;
     const WS_VISIBLE: isize = 0x1000_0000;
     const WS_CLIPSIBLINGS: isize = 0x0400_0000;
@@ -81,6 +84,13 @@ mod native {
     const WS_MINIMIZEBOX: isize = 0x0002_0000;
     const WS_MAXIMIZEBOX: isize = 0x0001_0000;
     const WS_EX_TOPMOST: isize = 0x0000_0008;
+
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const HWND_TOP: isize = 0;
+
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNA: i32 = 8;
 
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -146,10 +156,12 @@ mod native {
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn IsWindow(hwnd: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn GetClientRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
-        fn SetParent(hwnd_child: isize, hwnd_new_parent: isize) -> isize;
         fn RedrawWindow(hwnd: isize, lprc_update: isize, hrgn_update: isize, flags: u32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
@@ -168,6 +180,13 @@ mod native {
     const RDW_ERASE: u32 = 0x0004;
     const RDW_ALLCHILDREN: u32 = 0x0080;
     const RDW_UPDATENOW: u32 = 0x0100;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -584,12 +603,15 @@ mod native {
         child: Option<Child>,
         pid: u32,
         hwnd: isize,
+        parent_hwnd: isize,
+        hwnd_score: i64,
         orig_style: isize,
         orig_exstyle: isize,
         orig_client_w: i32,
         orig_client_h: i32,
         docked: bool,
         rect: (i32, i32, i32, i32),
+        pre_existing_guis: HashSet<isize>,
         message: String,
     }
 
@@ -599,12 +621,15 @@ mod native {
                 child: None,
                 pid: 0,
                 hwnd: 0,
+                parent_hwnd: 0,
+                hwnd_score: 0,
                 orig_style: 0,
                 orig_exstyle: 0,
                 orig_client_w: 0,
                 orig_client_h: 0,
                 docked: true,
                 rect: (24, 100, 640, 320),
+                pre_existing_guis: HashSet::new(),
                 message: String::new(),
             }
         }
@@ -615,56 +640,120 @@ mod native {
         STATE.get_or_init(|| Mutex::new(AhkState::default()))
     }
 
-    struct EnumSearch {
-        target_pid: u32,
-        found_hwnd: isize,
+    struct EnumSnapshot {
+        guis: HashSet<isize>,
     }
 
-    extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+    extern "system" fn snapshot_cb(hwnd: isize, lparam: isize) -> i32 {
         unsafe {
-            let ctx = &mut *(lparam as *mut EnumSearch);
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != ctx.target_pid || IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut rect = Rect::default();
-            if GetWindowRect(hwnd, &mut rect) == 0 {
-                return 1;
-            }
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            if w < 40 || h < 40 {
+            let ctx = &mut *(lparam as *mut EnumSnapshot);
+            if IsWindowVisible(hwnd) == 0 {
                 return 1;
             }
             let mut cls_buf = [0u16; 64];
             let len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
             if len > 0 {
                 let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-                if matches!(
-                    cls.as_str(),
-                    "tooltips_class32" | "SysShadow" | "MSCTFIME UI" | "IME"
-                ) {
-                    return 1;
+                if cls == "AutoHotkeyGUI" {
+                    ctx.guis.insert(hwnd);
                 }
             }
-            ctx.found_hwnd = hwnd;
-            return 0;
         }
+        1
     }
 
-    fn find_window_for_pid(pid: u32) -> isize {
-        if pid == 0 {
-            return 0;
+    fn snapshot_existing_ahk_guis() -> HashSet<isize> {
+        let mut ctx = EnumSnapshot {
+            guis: HashSet::new(),
+        };
+        unsafe {
+            EnumWindows(snapshot_cb, (&mut ctx as *mut EnumSnapshot) as isize);
         }
+        ctx.guis
+    }
+
+    struct EnumSearch {
+        target_pid: u32,
+        exclude_hwnd: isize,
+        pre_existing: *const HashSet<isize>,
+        best_hwnd: isize,
+        best_score: i64,
+    }
+
+    extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut EnumSearch);
+            if hwnd == ctx.exclude_hwnd || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+
+            let mut rect = Rect::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let w = (rect.right - rect.left) as i64;
+            let h = (rect.bottom - rect.top) as i64;
+            if w < 80 || h < 50 {
+                return 1;
+            }
+
+            let mut cls_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let cls = if len > 0 {
+                String::from_utf16_lossy(&cls_buf[..len as usize])
+            } else {
+                String::new()
+            };
+            if matches!(
+                cls.as_str(),
+                "tooltips_class32" | "SysShadow" | "MSCTFIME UI" | "IME"
+            ) {
+                return 1;
+            }
+
+            let is_ahk_gui = cls == "AutoHotkeyGUI";
+            let same_pid = ctx.target_pid != 0 && pid == ctx.target_pid;
+            let is_new_gui = is_ahk_gui && !(*ctx.pre_existing).contains(&hwnd);
+
+            // Match either:
+            // 1) A window belonging to our spawned AutoHotkey PID, OR
+            // 2) Any brand-new AutoHotkeyGUI (handles AHK launcher stubs, relaunch-as-admin, #SingleInstance Force)
+            if !same_pid && !is_new_gui {
+                return 1;
+            }
+
+            let area = w * h;
+            let score = area
+                + if is_ahk_gui { 50_000_000 } else { 0 }
+                + if same_pid { 10_000_000 } else { 0 }
+                + if is_new_gui { 5_000_000 } else { 0 };
+
+            if score > ctx.best_score {
+                ctx.best_score = score;
+                ctx.best_hwnd = hwnd;
+            }
+        }
+        1
+    }
+
+    fn find_best_ahk_window(
+        pid: u32,
+        exclude_hwnd: isize,
+        pre_existing: &HashSet<isize>,
+    ) -> (isize, i64) {
         let mut ctx = EnumSearch {
             target_pid: pid,
-            found_hwnd: 0,
+            exclude_hwnd,
+            pre_existing,
+            best_hwnd: 0,
+            best_score: 0,
         };
         unsafe {
             EnumWindows(enum_cb, (&mut ctx as *mut EnumSearch) as isize);
         }
-        ctx.found_hwnd
+        (ctx.best_hwnd, ctx.best_score)
     }
 
     fn measure_client_size(hwnd: isize) -> (i32, i32) {
@@ -673,14 +762,14 @@ mod native {
             if GetClientRect(hwnd, &mut r) != 0 {
                 let w = (r.right - r.left).max(0);
                 let h = (r.bottom - r.top).max(0);
-                if w >= 80 && h >= 60 {
+                if w >= 80 && h >= 50 {
                     return (w, h);
                 }
             }
             if GetWindowRect(hwnd, &mut r) != 0 {
                 let w = (r.right - r.left).max(0);
                 let h = (r.bottom - r.top).max(0);
-                if w >= 80 && h >= 60 {
+                if w >= 80 && h >= 50 {
                     return (w, h);
                 }
             }
@@ -688,47 +777,106 @@ mod native {
         (0, 0)
     }
 
+    /// Positions an owned borderless WS_POPUP window directly over the monitor glass
+    /// in screen coordinates so WebView2's DirectComposition compositor can NEVER cover it.
+    fn position_owned_overlay(
+        hwnd: isize,
+        parent_hwnd: isize,
+        rect: (i32, i32, i32, i32),
+        force_redraw: bool,
+        sync_zorder: bool,
+    ) {
+        if hwnd == 0 || parent_hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsWindow(parent_hwnd) == 0 {
+                return;
+            }
+            if IsIconic(parent_hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                return;
+            }
+            let mut pt = Point {
+                x: rect.0,
+                y: rect.1,
+            };
+            ClientToScreen(parent_hwnd, &mut pt);
+            let w = rect.2.max(80);
+            let h = rect.3.max(50);
+            let parent_topmost = (GetWindowLongPtrW(parent_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            let overlay_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            let topmost_changed = parent_topmost != overlay_topmost;
+            let insert_after = if parent_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if !sync_zorder && !topmost_changed {
+                flags |= SWP_NOZORDER;
+            }
+            // Skip redundant moves/redraws so live dropdowns and controls never flicker
+            let mut cur = Rect::default();
+            let unchanged = GetWindowRect(hwnd, &mut cur) != 0
+                && cur.left == pt.x
+                && cur.top == pt.y
+                && (cur.right - cur.left) == w
+                && (cur.bottom - cur.top) == h
+                && IsWindowVisible(hwnd) != 0
+                && !topmost_changed;
+            if !unchanged || sync_zorder || force_redraw {
+                SetWindowPos(hwnd, insert_after, pt.x, pt.y, w, h, flags);
+                ShowWindow(hwnd, SW_SHOWNA);
+                if force_redraw || !unchanged {
+                    RedrawWindow(
+                        hwnd,
+                        0,
+                        0,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
+            }
+        }
+    }
+
     fn dock_hwnd(hwnd: isize, parent_hwnd: isize, rect: (i32, i32, i32, i32)) -> (isize, isize) {
         unsafe {
             let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let orig_exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let child_style = (orig_style
-                & !(WS_POPUP
-                    | WS_CAPTION
+            let popup_style = (orig_style
+                & !(WS_CAPTION
                     | WS_THICKFRAME
                     | WS_SYSMENU
                     | WS_MINIMIZEBOX
-                    | WS_MAXIMIZEBOX))
-                | WS_CHILD
+                    | WS_MAXIMIZEBOX
+                    | WS_CHILD))
+                | WS_POPUP
                 | WS_VISIBLE
                 | WS_CLIPSIBLINGS;
-            let child_exstyle = orig_exstyle & !WS_EX_TOPMOST;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_exstyle);
-            SetParent(hwnd, parent_hwnd);
-            // Pass HWND_TOP (0) without SWP_NOZORDER so the reparented GUI renders above WebView2.
+            let exstyle = orig_exstyle & !WS_EX_TOPMOST;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, popup_style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exstyle);
+            // Set owner (NOT SetParent) so the real AHK GUI always renders ABOVE WebView2
+            // while still minimizing/restoring and layering tightly with ExpieTask.
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, parent_hwnd);
             SetWindowPos(
                 hwnd,
+                HWND_TOP,
                 0,
-                rect.0,
-                rect.1,
-                rect.2,
-                rect.3,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
-            RedrawWindow(
-                hwnd,
-                0,
-                0,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-            );
+            position_owned_overlay(hwnd, parent_hwnd, rect, true, true);
             (orig_style, orig_exstyle)
         }
     }
 
     fn undock_hwnd(hwnd: isize, orig_style: isize, orig_exstyle: isize) {
         unsafe {
-            SetParent(hwnd, 0);
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
             if orig_style != 0 {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
             }
@@ -742,6 +890,16 @@ mod native {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
+        }
+    }
+
+    pub fn sync_dock_position(parent_hwnd: isize) {
+        let (hwnd, docked, rect) = {
+            let st = ahk_state().lock().unwrap();
+            (st.hwnd, st.docked, st.rect)
+        };
+        if docked && hwnd != 0 && parent_hwnd != 0 {
+            position_owned_overlay(hwnd, parent_hwnd, rect, false, false);
         }
     }
 
@@ -785,10 +943,13 @@ mod native {
         }
         st.pid = 0;
         st.hwnd = 0;
+        st.parent_hwnd = 0;
+        st.hwnd_score = 0;
         st.orig_style = 0;
         st.orig_exstyle = 0;
         st.orig_client_w = 0;
         st.orig_client_h = 0;
+        st.pre_existing_guis.clear();
         st.message.clear();
     }
 
@@ -857,6 +1018,8 @@ mod native {
             (temp_path, None)
         };
 
+        let pre_guis = snapshot_existing_ahk_guis();
+
         let mut cmd = Command::new(&exe);
         cmd.arg(&target_script);
         if let Some(dir) = work_dir {
@@ -880,21 +1043,24 @@ mod native {
 
         st.pid = child.id();
         st.child = Some(child);
+        st.parent_hwnd = parent_hwnd;
         st.docked = true;
         st.rect = (x, y, width.max(120), height.max(90));
-        st.message = "Running script…".into();
+        st.pre_existing_guis = pre_guis;
+        st.message = "Waiting for script window…".into();
 
-        // Give GUI scripts time to create and show their main window
-        for _ in 0..16 {
-            thread::sleep(Duration::from_millis(60));
-            let found = find_window_for_pid(st.pid);
-            if found != 0 {
+        // Give AutoHotkey scripts time to spawn their real AutoHotkeyGUI window
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(65));
+            let (found, score) =
+                find_best_ahk_window(st.pid, parent_hwnd, &st.pre_existing_guis);
+            if found != 0 && score >= 50_000_000 {
                 st.hwnd = found;
-                // Measure real native client dimensions BEFORE stripping window borders
+                st.hwnd_score = score;
                 let (cw, ch) = measure_client_size(found);
                 st.orig_client_w = cw;
                 st.orig_client_h = ch;
-                let dock_rect = if cw >= 80 && ch >= 60 {
+                let dock_rect = if cw >= 80 && ch >= 50 {
                     (st.rect.0, st.rect.1, cw, ch)
                 } else {
                     st.rect
@@ -920,32 +1086,26 @@ mod native {
     }
 
     pub fn move_ahk_dock(x: i32, y: i32, width: i32, height: i32) {
-        let mut st = ahk_state().lock().unwrap();
-        st.rect = (x, y, width.max(120), height.max(90));
-        if st.docked && st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0 {
-            unsafe {
-                // Keep reparented window above WebView2 on every resize/move.
-                SetWindowPos(
-                    st.hwnd,
-                    0,
-                    st.rect.0,
-                    st.rect.1,
-                    st.rect.2,
-                    st.rect.3,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                RedrawWindow(
-                    st.hwnd,
-                    0,
-                    0,
-                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                );
-            }
+        let (hwnd, parent_hwnd, docked, rect) = {
+            let mut st = ahk_state().lock().unwrap();
+            st.rect = (x, y, width.max(120), height.max(90));
+            (st.hwnd, st.parent_hwnd, st.docked, st.rect)
+        };
+        if docked && hwnd != 0 && parent_hwnd != 0 {
+            position_owned_overlay(hwnd, parent_hwnd, rect, false, false);
         }
     }
 
-    pub fn set_ahk_docked(parent_hwnd: isize, docked: bool, x: i32, y: i32, width: i32, height: i32) {
+    pub fn set_ahk_docked(
+        parent_hwnd: isize,
+        docked: bool,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
         let mut st = ahk_state().lock().unwrap();
+        st.parent_hwnd = parent_hwnd;
         st.docked = docked;
         st.rect = (x, y, width.max(120), height.max(90));
         if st.hwnd == 0 || unsafe { IsWindow(st.hwnd) } == 0 {
@@ -971,35 +1131,10 @@ mod native {
 
     pub fn poll_ahk(parent_hwnd: isize) -> AhkStatus {
         let mut st = ahk_state().lock().unwrap();
-        if let Some(child) = st.child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    stop_locked(&mut st);
-                    return AhkStatus {
-                        alive: false,
-                        pid: 0,
-                        docked: true,
-                        has_window: false,
-                        win_width: 0,
-                        win_height: 0,
-                        message: "Script exited".into(),
-                    };
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    stop_locked(&mut st);
-                    return AhkStatus {
-                        alive: false,
-                        pid: 0,
-                        docked: true,
-                        has_window: false,
-                        win_width: 0,
-                        win_height: 0,
-                        message: "Stopped".into(),
-                    };
-                }
-            }
-        } else {
+        st.parent_hwnd = parent_hwnd;
+
+        // Nothing launched — never scan or steal unrelated AutoHotkey windows on the user's PC
+        if st.pid == 0 && st.child.is_none() && st.hwnd == 0 {
             return AhkStatus {
                 alive: false,
                 pid: 0,
@@ -1011,25 +1146,95 @@ mod native {
             };
         }
 
-        if st.hwnd == 0 || unsafe { IsWindow(st.hwnd) } == 0 {
-            let found = find_window_for_pid(st.pid);
-            if found != 0 {
-                st.hwnd = found;
-                let (cw, ch) = measure_client_size(found);
+        let mut hwnd_still_alive = st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0;
+        let child_exited = if let Some(child) = st.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        } else {
+            true
+        };
+
+        let mut just_attached = false;
+
+        // Keep running if EITHER the spawned process is still running OR a real GUI window
+        // (e.g. from an AHK launcher stub / relaunch) is still alive!
+        if child_exited && !hwnd_still_alive {
+            // One final check in case the launcher stub spawned a brand-new AutoHotkeyGUI
+            let (late_hwnd, late_score) =
+                find_best_ahk_window(st.pid, parent_hwnd, &st.pre_existing_guis);
+            if late_hwnd != 0 && late_score >= 50_000_000 {
+                st.hwnd = late_hwnd;
+                st.hwnd_score = late_score;
+                hwnd_still_alive = true;
+                just_attached = true;
+                let (cw, ch) = measure_client_size(late_hwnd);
                 st.orig_client_w = cw;
                 st.orig_client_h = ch;
                 if st.docked {
-                    let dock_rect = if cw >= 80 && ch >= 60 {
+                    let dock_rect = if cw >= 80 && ch >= 50 {
                         (st.rect.0, st.rect.1, cw, ch)
                     } else {
                         st.rect
                     };
                     st.rect = dock_rect;
-                    let (os, oe) = dock_hwnd(found, parent_hwnd, dock_rect);
+                    let (os, oe) = dock_hwnd(late_hwnd, parent_hwnd, dock_rect);
                     st.orig_style = os;
                     st.orig_exstyle = oe;
                     st.message = "Docked live inside monitor".into();
                 }
+            } else {
+                let had_process = st.child.is_some();
+                stop_locked(&mut st);
+                return AhkStatus {
+                    alive: false,
+                    pid: 0,
+                    docked: st.docked,
+                    has_window: false,
+                    win_width: 0,
+                    win_height: 0,
+                    message: if had_process {
+                        "Script exited".into()
+                    } else {
+                        String::new()
+                    },
+                };
+            }
+        }
+
+        // Continuously upgrade if a larger/real AutoHotkeyGUI replaces a splash or dialog!
+        if !just_attached {
+            let (cand_hwnd, cand_score) =
+                find_best_ahk_window(st.pid, parent_hwnd, &st.pre_existing_guis);
+            let should_attach = cand_hwnd != 0
+                && (!hwnd_still_alive
+                    || (cand_hwnd != st.hwnd && cand_score > st.hwnd_score + 20_000));
+
+            if should_attach {
+                if hwnd_still_alive {
+                    undock_hwnd(st.hwnd, st.orig_style, st.orig_exstyle);
+                }
+                st.hwnd = cand_hwnd;
+                st.hwnd_score = cand_score;
+                let (cw, ch) = measure_client_size(cand_hwnd);
+                st.orig_client_w = cw;
+                st.orig_client_h = ch;
+                if st.docked {
+                    let dock_rect = if cw >= 80 && ch >= 50 {
+                        (st.rect.0, st.rect.1, cw, ch)
+                    } else {
+                        st.rect
+                    };
+                    st.rect = dock_rect;
+                    let (os, oe) = dock_hwnd(cand_hwnd, parent_hwnd, dock_rect);
+                    st.orig_style = os;
+                    st.orig_exstyle = oe;
+                    st.message = "Docked live inside monitor".into();
+                }
+            } else if st.docked && hwnd_still_alive {
+                position_owned_overlay(st.hwnd, parent_hwnd, st.rect, false, false);
             }
         }
 
@@ -1037,7 +1242,7 @@ mod native {
             alive: true,
             pid: st.pid,
             docked: st.docked,
-            has_window: st.hwnd != 0,
+            has_window: st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0,
             win_width: st.orig_client_w,
             win_height: st.orig_client_h,
             message: st.message.clone(),
@@ -1109,6 +1314,7 @@ mod native {
         }
     }
     pub fn stop_ahk() {}
+    pub fn sync_dock_position(_parent_hwnd: isize) {}
 }
 
 fn get_hwnd(window: &WebviewWindow) -> isize {
@@ -1130,6 +1336,24 @@ fn set_always_on_top(window: WebviewWindow, pinned: bool) {
 #[tauri::command]
 fn resize_window(window: WebviewWindow, width: f64, height: f64) {
     let _ = window.set_size(LogicalSize::new(width.max(360.0), height.max(460.0)));
+    native::sync_dock_position(get_hwnd(&window));
+}
+
+#[tauri::command]
+fn minimize_window(window: WebviewWindow) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn close_window(window: WebviewWindow) {
+    native::stop_engine();
+    native::stop_ahk();
+    let _ = window.close();
+}
+
+#[tauri::command]
+fn start_dragging(window: WebviewWindow) {
+    let _ = window.start_dragging();
 }
 
 #[tauri::command]
@@ -1201,15 +1425,32 @@ fn main() {
             native::spawn_hotkey_watcher();
             Ok(())
         })
-        .on_window_event(|_window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                native::stop_engine();
-                native::stop_ahk();
+        .on_window_event(|window, event| {
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    native::stop_engine();
+                    native::stop_ahk();
+                }
+                tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::Focused(_) => {
+                    #[cfg(windows)]
+                    {
+                        if let Ok(hwnd) = window.hwnd() {
+                            native::sync_dock_position(hwnd.0 as isize);
+                        }
+                    }
+                    let _ = window;
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
             set_always_on_top,
             resize_window,
+            minimize_window,
+            close_window,
+            start_dragging,
             sync_hotkeys,
             start_engine,
             stop_engine,

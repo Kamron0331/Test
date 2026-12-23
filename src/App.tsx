@@ -1,4 +1,4 @@
-import {ArrowLeft, ChevronDown, Pin, PinOff, SlidersHorizontal} from 'lucide-react';
+import {ArrowLeft, ChevronDown, Minus, Pin, PinOff, SlidersHorizontal, X} from 'lucide-react';
 import {CSSProperties, ReactNode, useEffect, useMemo, useState} from 'react';
 import {AhkPanel, NativeMonitorFrame} from './components/AhkPanel';
 import {CustomizeStudio} from './components/CustomizeStudio';
@@ -16,9 +16,12 @@ import {
   saveProfileStore,
 } from './data/profiles';
 import {
+  closeNativeWindow,
   isDesktopApp,
+  minimizeNativeWindow,
   resizeNativeWindow,
   setNativeAlwaysOnTop,
+  startNativeDrag,
   syncNativeHotkeys,
 } from './desktop/bridge';
 import {
@@ -278,7 +281,11 @@ export default function App() {
 
   useEffect(() => {
     if (!inDesktop) return;
+    document.documentElement.dataset.desktop = 'true';
     void setNativeAlwaysOnTop(config.alwaysOnTop);
+    return () => {
+      delete document.documentElement.dataset.desktop;
+    };
   }, [inDesktop, config.alwaysOnTop]);
 
   useEffect(() => {
@@ -289,20 +296,20 @@ export default function App() {
   useEffect(() => {
     if (!inDesktop) return;
     if (studioOpen) {
-      void resizeNativeWindow(980, 690);
+      void resizeNativeWindow(960, 668);
     } else if (ahkOpen && ahkNativeFrame) {
       const availW = window.screen?.availWidth || 1280;
       const availH = window.screen?.availHeight || 720;
-      const targetW = Math.min(availW - 24, Math.max(520, ahkNativeFrame.width + 88));
+      const targetW = Math.min(availW - 24, Math.max(500, ahkNativeFrame.width + 64));
       const targetH = Math.min(
         availH - 40,
-        Math.max(460, ahkNativeFrame.height + 245 + (ahkNativeFrame.detailsOpen ? 168 : 0))
+        Math.max(460, ahkNativeFrame.height + 212 + (ahkNativeFrame.detailsOpen ? 168 : 0))
       );
       void resizeNativeWindow(targetW, targetH);
     } else if (ahkOpen && ahkExpanded) {
-      void resizeNativeWindow(760, 560);
+      void resizeNativeWindow(740, 540);
     } else {
-      void resizeNativeWindow(Math.max(380, layout.widthPx + 32), 540);
+      void resizeNativeWindow(Math.max(360, layout.widthPx), 516);
     }
   }, [inDesktop, studioOpen, ahkOpen, ahkExpanded, ahkNativeFrame, layout.widthPx]);
 
@@ -868,18 +875,28 @@ export default function App() {
 
   return (
     <div
-      className="flex min-h-screen w-full items-center justify-center p-3 transition-colors duration-300"
-      style={{
-        background: isLightTheme
-          ? `radial-gradient(ellipse 80% 60% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 12%, transparent) 0%, transparent 70%), #e9e4dc`
-          : `radial-gradient(ellipse 75% 55% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 14%, transparent) 0%, transparent 68%), #090809`,
-      }}
+      className={
+        inDesktop
+          ? 'flex min-h-screen w-full items-stretch justify-center bg-transparent p-0'
+          : 'flex min-h-screen w-full items-center justify-center p-3 transition-colors duration-300'
+      }
+      style={
+        inDesktop
+          ? undefined
+          : {
+              background: isLightTheme
+                ? `radial-gradient(ellipse 80% 60% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 12%, transparent) 0%, transparent 70%), #e9e4dc`
+                : `radial-gradient(ellipse 75% 55% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 14%, transparent) 0%, transparent 68%), #090809`,
+            }
+      }
     >
       <main
         data-theme={isLightTheme ? 'light' : 'dark'}
         data-box={layout.boxStyle || 'soft'}
-        className="ex-theme-shell relative w-full overflow-hidden transition-[max-width,border-color,background-color,border-radius,box-shadow] duration-200"
-        style={shellStyle}
+        className={`ex-theme-shell relative w-full overflow-hidden transition-[max-width,border-color,background-color,border-radius,box-shadow] duration-200 ${
+          inDesktop ? 'min-h-screen shadow-none' : ''
+        }`}
+        style={inDesktop ? {...shellStyle, maxWidth: '100%', boxShadow: 'none'} : shellStyle}
       >
         {/* Scoped changeable background inside widget box */}
         <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden" aria-hidden="true">
@@ -925,8 +942,21 @@ export default function App() {
             />
           ) : (
             <>
-              {/* Clean focused utility header (no Download button) */}
-              <header className="flex items-center justify-between gap-2 pb-3.5">
+              {/* Clean focused utility header — acts as drag bar in frameless desktop window */}
+              <header
+                data-tauri-drag-region={inDesktop ? true : undefined}
+                onMouseDown={
+                  inDesktop
+                    ? (e) => {
+                        if ((e.target as HTMLElement).closest('button, input, select')) return;
+                        void startNativeDrag();
+                      }
+                    : undefined
+                }
+                className={`flex items-center justify-between gap-2 pb-3.5 ${
+                  inDesktop ? 'cursor-grab active:cursor-grabbing select-none' : ''
+                }`}
+              >
                 <div className="flex min-w-0 items-center gap-2">
                   {ahkOpen && (
                     <button
@@ -942,7 +972,7 @@ export default function App() {
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </button>
                   )}
-                  <h1 className="ex-title truncate font-bold tracking-tight">
+                  <h1 className="ex-title truncate font-bold tracking-tight pointer-events-none">
                     {ahkOpen && ahkScriptName ? ahkScriptName.replace(/\.(ahk|txt)$/i, '') : layout.appTitle}
                   </h1>
                 </div>
@@ -993,6 +1023,29 @@ export default function App() {
                     {config.alwaysOnTop ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
                     {config.alwaysOnTop ? 'Pinned' : 'Pin'}
                   </button>
+
+                  {inDesktop && (
+                    <div className="ml-0.5 flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void minimizeNativeWindow()}
+                        title="Minimize"
+                        aria-label="Minimize window"
+                        className="ex-btn-ghost flex h-7 w-7 items-center justify-center rounded-lg"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void closeNativeWindow()}
+                        title="Close"
+                        aria-label="Close window"
+                        className="ex-btn-ghost flex h-7 w-7 items-center justify-center rounded-lg hover:border-rose-400/40 hover:bg-rose-500/20 hover:text-rose-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </header>
 
