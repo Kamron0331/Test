@@ -19,7 +19,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -32,7 +32,11 @@ jobs:
       - name: Install web dependencies
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          if (Test-Path package-lock.json) {
+            npm ci --legacy-peer-deps
+          } else {
+            npm install --legacy-peer-deps --no-audit --no-fund
+          }
 
       - name: Build Tauri v2 Windows app (.exe & installer)
         run: npm exec --yes @tauri-apps/cli@2 build
