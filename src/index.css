@@ -3,41 +3,41 @@
 :root {
   --app-font: 'DM Sans', system-ui, sans-serif;
   --mono-font: 'JetBrains Mono', ui-monospace, monospace;
-  --ex-bg: #161213;
-  --ex-accent: #f29bb2;
-  --ex-accent-ink: #181314;
-  --ex-surface: #1e191b;
-  --ex-border: #3a3134;
-  --ex-block-bg: rgba(30, 25, 27, 0.78);
-  --ex-block-border: rgba(58, 49, 52, 0.75);
+  --ex-bg: #121215;
+  --ex-accent: #e58ea7;
+  --ex-accent-ink: #141213;
+  --ex-surface: #19191d;
+  --ex-border: #2c2c33;
+  --ex-block-bg: rgba(25, 25, 29, 0.92);
+  --ex-block-border: rgba(255, 255, 255, 0.08);
   --ex-block-blur: none;
-  --ex-text: #f7f4f2;
-  --ex-title-text: #f7f4f2;
-  --ex-muted: rgba(255, 255, 255, 0.58);
-  --ex-mono-text: #f7f4f2;
-  --ex-ghost-ink: #d8d4d8;
-  --ex-radius: 18px;
-  --ex-inner-radius: 12px;
+  --ex-text: #f4f4f6;
+  --ex-title-text: #f4f4f6;
+  --ex-muted: rgba(244, 244, 246, 0.56);
+  --ex-mono-text: #f4f4f6;
+  --ex-ghost-ink: #d4d4d8;
+  --ex-radius: 12px;
+  --ex-inner-radius: 8px;
   --ex-border-width: 1px;
   --ex-border-style: solid;
-  --ex-shell-shadow: 0 28px 68px -18px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.1);
-  --ex-glow-color: #f29bb2;
-  --ex-glow-strength: 0.14;
+  --ex-shell-shadow: 0 20px 48px -18px rgba(0, 0, 0, 0.68);
+  --ex-glow-color: #e58ea7;
+  --ex-glow-strength: 0;
   --ex-title-scale: 1;
-  --ex-letter-spacing: 0em;
-  --ex-pad: 16px;
-  --ex-field-bg: rgba(255, 255, 255, 0.06);
-  --ex-field-hover: rgba(255, 255, 255, 0.1);
-  --ex-field-border: rgba(255, 255, 255, 0.12);
-  --ex-track-bg: rgba(0, 0, 0, 0.3);
-  --ex-track-border: rgba(255, 255, 255, 0.08);
-  --ex-seg-active-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.1) 100%);
-  --ex-seg-active-ink: #ffffff;
-  --ex-ghost-bg: rgba(255, 255, 255, 0.06);
-  --ex-ghost-hover: rgba(255, 255, 255, 0.11);
-  --ex-ghost-border: rgba(255, 255, 255, 0.12);
-  --ex-divider: rgba(255, 255, 255, 0.09);
-  --ex-focus-ring: rgba(242, 155, 178, 0.6);
+  --ex-letter-spacing: -0.01em;
+  --ex-pad: 14px;
+  --ex-field-bg: rgba(255, 255, 255, 0.045);
+  --ex-field-hover: rgba(255, 255, 255, 0.08);
+  --ex-field-border: rgba(255, 255, 255, 0.1);
+  --ex-track-bg: rgba(0, 0, 0, 0.34);
+  --ex-track-border: rgba(255, 255, 255, 0.07);
+  --ex-seg-active-bg: rgba(255, 255, 255, 0.12);
+  --ex-seg-active-ink: #f4f4f6;
+  --ex-ghost-bg: rgba(255, 255, 255, 0.04);
+  --ex-ghost-hover: rgba(255, 255, 255, 0.09);
+  --ex-ghost-border: rgba(255, 255, 255, 0.09);
+  --ex-divider: rgba(255, 255, 255, 0.07);
+  --ex-focus-ring: rgba(229, 142, 167, 0.55);
 }
 
 @layer base {
@@ -113,25 +113,14 @@
 }
 
 .ex-accent-btn {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ex-accent) 94%, white 12%) 0%,
-    var(--ex-accent) 100%
-  );
+  background-color: var(--ex-accent);
   color: var(--ex-accent-ink);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.34),
-    0 6px 20px -8px color-mix(in srgb, var(--ex-accent) 68%, transparent);
   transition:
     filter 140ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 120ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 100ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .ex-accent-btn:hover {
   filter: brightness(1.06);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.42),
-    0 10px 24px -8px color-mix(in srgb, var(--ex-accent) 80%, transparent);
 }
 .ex-accent-btn:active {
   transform: scale(0.985);
@@ -141,11 +130,9 @@
   background-color: var(--ex-field-bg);
   border: var(--ex-border-width) var(--ex-border-style) var(--ex-field-border);
   color: var(--ex-text);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
   transition:
     background-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1);
+    border-color 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .ex-field input,
 .ex-field select,
@@ -157,12 +144,11 @@
 }
 .ex-field:hover {
   background-color: var(--ex-field-hover);
-  border-color: color-mix(in srgb, var(--ex-focus-ring) 45%, var(--ex-field-border));
+  border-color: rgba(255, 255, 255, 0.18);
 }
 .ex-field:focus,
 .ex-field:focus-within {
   border-color: var(--ex-focus-ring);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ex-focus-ring) 30%, transparent);
 }
 
 /* Light theme compatibility strictly for residual Tailwind utility labels */
@@ -211,35 +197,30 @@
 .ex-seg-track {
   background-color: var(--ex-track-bg);
   border: 1px var(--ex-border-style) var(--ex-track-border);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.16);
 }
 
 .ex-seg-active {
   background: var(--ex-seg-active-bg);
   color: var(--ex-seg-active-ink);
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.25),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .ex-btn-ghost {
   background-color: var(--ex-ghost-bg);
   border: var(--ex-border-width) var(--ex-border-style) var(--ex-ghost-border);
   color: var(--ex-ghost-ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   transition:
     background-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
     border-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
     color 140ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 100ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .ex-btn-ghost:hover {
   background-color: var(--ex-ghost-hover);
-  border-color: color-mix(in srgb, var(--ex-focus-ring) 45%, var(--ex-ghost-border));
+  border-color: rgba(255, 255, 255, 0.18);
   color: var(--ex-text);
 }
 .ex-btn-ghost:active {
-  transform: scale(0.975);
+  transform: scale(0.98);
 }
 
 .ex-focus:focus,
@@ -255,6 +236,11 @@
   color: var(--ex-text);
   box-shadow: var(--ex-shell-shadow);
   letter-spacing: var(--ex-letter-spacing);
+}
+
+.ex-theme-shell[data-egg='stealth'] {
+  --ex-accent: #7dd3fc !important;
+  --ex-focus-ring: rgba(125, 211, 252, 0.55) !important;
 }
 
 /* Box Style: Pill */
@@ -309,31 +295,14 @@
   box-shadow: none;
 }
 
-/* Mock Monitor Bezel for Macro Host */
+/* Native viewport frame for real AutoHotkey windows */
 .ex-monitor-bezel {
-  background: linear-gradient(180deg, #27272c 0%, #17171b 55%, #111114 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    inset 0 -2px 4px rgba(0, 0, 0, 0.65),
-    0 20px 38px -14px rgba(0, 0, 0, 0.78);
+  background-color: #101012;
+  border: 1px solid rgba(255, 255, 255, 0.1);
 }
 .ex-monitor-screen {
-  background:
-    radial-gradient(ellipse 90% 70% at 50% 0%, rgba(255, 255, 255, 0.05) 0%, transparent 65%),
-    #0b0d12;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
-    inset 0 8px 24px rgba(0, 0, 0, 0.6);
-}
-.ex-monitor-neck {
-  background: linear-gradient(90deg, #1b1b1f 0%, #2d2d34 45%, #17171a 100%);
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.5);
-}
-.ex-monitor-base {
-  background: linear-gradient(180deg, #2e2e35 0%, #19191d 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 6px 14px rgba(0, 0, 0, 0.6);
+  background-color: #09090b;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .ex-theme-pad {
@@ -451,4 +420,13 @@ input[type='checkbox'].ex-check:checked::after {
 }
 .ex-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

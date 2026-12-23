@@ -1,5 +1,5 @@
 import {ArrowLeft, ChevronDown, Minus, Pin, PinOff, SlidersHorizontal, X} from 'lucide-react';
-import {CSSProperties, ReactNode, useEffect, useMemo, useState} from 'react';
+import {CSSProperties, ReactNode, useEffect, useMemo, useRef, useState} from 'react';
 import {AhkPanel, NativeMonitorFrame} from './components/AhkPanel';
 import {CustomizeStudio} from './components/CustomizeStudio';
 import {KeyCaptureControl} from './components/KeyCaptureControl';
@@ -60,6 +60,10 @@ export default function App() {
   const [advancedKeys, setAdvancedKeys] = useState(false);
   const [hexDraft, setHexDraft] = useState('');
   const [hexErr, setHexErr] = useState(false);
+  const [eggQuip, setEggQuip] = useState('');
+  const [eggMode, setEggMode] = useState(false);
+  const titleTapRef = useRef({count: 0, lastAt: 0, quipIdx: 0});
+  const eggTimerRef = useRef<number | null>(null);
   const inDesktop = isDesktopApp();
 
   const activeProfile = store.profiles.find((p) => p.id === store.activeId) || store.profiles[0];
@@ -247,13 +251,99 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [ahkOpen, layout.editHotkeyVk]);
 
+  // Hidden Konami code easter egg (toggles subtle cool-blue stealth accent)
   useEffect(() => {
-    const res = saveProfileStore(store);
-    if (res.trimmedAssets) {
-      setStorageNote('Browser storage full — large images/fonts cleared while all settings stayed saved.');
-    } else if (storageNote && res.ok) {
-      setStorageNote('');
+    const seq = [
+      'ArrowUp',
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'ArrowLeft',
+      'ArrowRight',
+      'b',
+      'a',
+    ];
+    let idx = 0;
+    const showQuip = (msg: string) => {
+      setEggQuip(msg);
+      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
+      eggTimerRef.current = window.setTimeout(() => {
+        eggTimerRef.current = null;
+        setEggQuip('');
+      }, 2800);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const expected = seq[idx];
+      const match =
+        expected.length === 1 ? e.key.toLowerCase() === expected : e.key === expected;
+      if (match) {
+        idx += 1;
+        if (idx === seq.length) {
+          idx = 0;
+          setEggMode((m) => {
+            const next = !m;
+            showQuip(next ? 'stealth mode on' : 'back to normal');
+            return next;
+          });
+        }
+      } else {
+        idx = e.key === seq[0] ? 1 : 0;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
+    };
+  }, []);
+
+  const handleTitleTap = () => {
+    const now = performance.now();
+    const state = titleTapRef.current;
+    state.count = now - state.lastAt < 900 ? state.count + 1 : 1;
+    state.lastAt = now;
+    if (state.count >= 7) {
+      state.count = 0;
+      const quips = [
+        'still not vibecoded',
+        'certified smooth',
+        'hydration check',
+        'zero neon slop',
+        'touch grass soon',
+      ];
+      const msg = quips[state.quipIdx % quips.length];
+      state.quipIdx += 1;
+      setEggQuip(msg);
+      if (eggTimerRef.current !== null) window.clearTimeout(eggTimerRef.current);
+      eggTimerRef.current = window.setTimeout(() => {
+        eggTimerRef.current = null;
+        setEggQuip('');
+      }, 2800);
     }
+  };
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      const res = saveProfileStore(store);
+      if (res.trimmedAssets) {
+        setStorageNote('Browser storage full — large images/fonts cleared while all settings stayed saved.');
+      } else if (res.ok) {
+        setStorageNote((prev) => (prev ? '' : prev));
+      }
+    }, 300);
+    const flush = () => {
+      window.clearTimeout(id);
+      saveProfileStore(store);
+    };
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.clearTimeout(id);
+      window.removeEventListener('beforeunload', flush);
+    };
   }, [store]);
 
   // Apply selected font (including uploaded .ttf/.otf/.woff2 font file)
@@ -300,16 +390,16 @@ export default function App() {
     } else if (ahkOpen && ahkNativeFrame) {
       const availW = window.screen?.availWidth || 1280;
       const availH = window.screen?.availHeight || 720;
-      const targetW = Math.min(availW - 24, Math.max(500, ahkNativeFrame.width + 64));
+      const targetW = Math.min(availW - 24, Math.max(460, ahkNativeFrame.width + 32));
       const targetH = Math.min(
         availH - 40,
-        Math.max(460, ahkNativeFrame.height + 212 + (ahkNativeFrame.detailsOpen ? 168 : 0))
+        Math.max(420, ahkNativeFrame.height + 168 + (ahkNativeFrame.detailsOpen ? 168 : 0))
       );
       void resizeNativeWindow(targetW, targetH);
     } else if (ahkOpen && ahkExpanded) {
-      void resizeNativeWindow(740, 540);
+      void resizeNativeWindow(720, 496);
     } else {
-      void resizeNativeWindow(Math.max(360, layout.widthPx), 516);
+      void resizeNativeWindow(Math.max(360, layout.widthPx), 498);
     }
   }, [inDesktop, studioOpen, ahkOpen, ahkExpanded, ahkNativeFrame, layout.widthPx]);
 
@@ -359,9 +449,9 @@ export default function App() {
     maxWidth: studioOpen
       ? '960px'
       : ahkOpen && ahkNativeFrame
-        ? `${Math.min((typeof window !== 'undefined' ? window.screen?.availWidth || 1280 : 1280) - 32, Math.max(500, ahkNativeFrame.width + 64))}px`
+        ? `${Math.min((typeof window !== 'undefined' ? window.screen?.availWidth || 1280 : 1280) - 32, Math.max(460, ahkNativeFrame.width + 32))}px`
         : ahkOpen && ahkExpanded
-          ? '740px'
+          ? '720px'
           : `${layout.widthPx}px`,
     fontSize: `${Math.round(13 * layout.fontScale)}px`,
     fontWeight: Number(config.fontWeight || '400'),
@@ -604,9 +694,9 @@ export default function App() {
               type="button"
               aria-pressed={activeMod}
               onClick={() => toggleMod(m)}
-              className={`h-8 rounded-xl text-[11px] font-medium capitalize transition-all ${
+              className={`h-8 rounded-lg text-[11px] font-medium capitalize transition-colors ${
                 activeMod
-                  ? 'border border-[var(--ex-accent)] bg-white/[0.1] shadow-[0_0_0_2px_color-mix(in_srgb,var(--ex-accent)_16%,transparent)]'
+                  ? 'border border-[var(--ex-accent)] bg-white/[0.08]'
                   : 'ex-btn-ghost'
               }`}
               style={activeMod ? {color: 'var(--ex-title-text)'} : undefined}
@@ -884,16 +974,15 @@ export default function App() {
         inDesktop
           ? undefined
           : {
-              background: isLightTheme
-                ? `radial-gradient(ellipse 80% 60% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 12%, transparent) 0%, transparent 70%), #e9e4dc`
-                : `radial-gradient(ellipse 75% 55% at 50% 0%, color-mix(in srgb, ${tokens.effectiveColors.glowColor} 14%, transparent) 0%, transparent 68%), #090809`,
+              backgroundColor: isLightTheme ? '#ebe7df' : '#0b0b0d',
             }
       }
     >
       <main
         data-theme={isLightTheme ? 'light' : 'dark'}
-        data-box={layout.boxStyle || 'soft'}
-        className={`ex-theme-shell relative w-full overflow-hidden transition-[max-width,border-color,background-color,border-radius,box-shadow] duration-200 ${
+        data-box={layout.boxStyle || 'crisp'}
+        data-egg={eggMode ? 'stealth' : undefined}
+        className={`ex-theme-shell relative w-full overflow-hidden ${
           inDesktop ? 'min-h-screen shadow-none' : ''
         }`}
         style={inDesktop ? {...shellStyle, maxWidth: '100%', boxShadow: 'none'} : shellStyle}
@@ -911,20 +1000,22 @@ export default function App() {
             />
           )}
           <div
-            className="absolute inset-0 transition-opacity duration-150"
+            className="absolute inset-0"
             style={{
               backgroundColor: isLightTheme
                 ? `rgba(255, 255, 255, ${config.scrimOpacity})`
-                : `rgba(12, 9, 10, ${config.scrimOpacity})`,
+                : `rgba(10, 10, 12, ${config.scrimOpacity})`,
             }}
           />
-          <div
-            className="absolute inset-x-0 top-0 h-44"
-            style={{
-              opacity: layout.customStyle.glowStrength,
-              background: 'radial-gradient(ellipse 80% 100% at 50% 0%, var(--ex-glow-color) 0%, transparent 72%)',
-            }}
-          />
+          {layout.customStyle.glowStrength > 0 && (
+            <div
+              className="absolute inset-x-0 top-0 h-44"
+              style={{
+                opacity: layout.customStyle.glowStrength,
+                background: 'radial-gradient(ellipse 80% 100% at 50% 0%, var(--ex-glow-color) 0%, transparent 72%)',
+              }}
+            />
+          )}
         </div>
 
         {/* Interactive content */}
@@ -972,9 +1063,17 @@ export default function App() {
                       <ArrowLeft className="h-3.5 w-3.5" />
                     </button>
                   )}
-                  <h1 className="ex-title truncate font-bold tracking-tight pointer-events-none">
+                  <h1
+                    onClick={handleTitleTap}
+                    className="ex-title truncate font-semibold tracking-tight select-none"
+                  >
                     {ahkOpen && ahkScriptName ? ahkScriptName.replace(/\.(ahk|txt)$/i, '') : layout.appTitle}
                   </h1>
+                  {eggQuip && (
+                    <span className="shrink-0 text-[10.5px] font-medium text-zinc-500">
+                      · {eggQuip}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -1013,9 +1112,9 @@ export default function App() {
                         ? 'Pinned: stays overlaid above other apps. Click to allow tabbing out.'
                         : 'Unpinned: tabs behind other apps normally. Click to keep overlaid.'
                     }
-                    className={`flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition-all whitespace-nowrap shrink-0 ${
+                    className={`flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                       config.alwaysOnTop
-                        ? 'border border-[var(--ex-accent)] bg-white/[0.1]'
+                        ? 'border border-[var(--ex-accent)] bg-white/[0.08]'
                         : 'ex-btn-ghost'
                     }`}
                     style={config.alwaysOnTop ? {color: 'var(--ex-title-text)'} : undefined}
@@ -1065,7 +1164,7 @@ export default function App() {
               ) : (
                 <>
                   {/* Clean 2-tab utility bar: Autoclicker & Keyspammer */}
-                  <nav className={`ex-seg-track mb-3.5 grid gap-0.5 rounded-xl p-1 text-[11px] font-medium ${tabGridCols}`}>
+                  <nav className={`ex-seg-track mb-3.5 grid gap-0.5 rounded-lg p-1 text-[11px] font-medium ${tabGridCols}`}>
                     {visibleTabs.map((id) => (
                       <button
                         key={id}
@@ -1075,7 +1174,7 @@ export default function App() {
                           if (id === 'clicker') patch({engineMode: 'clicker'});
                           if (id === 'keys') patch({engineMode: 'key'});
                         }}
-                        className={`h-7 truncate rounded-lg px-1 transition-all whitespace-nowrap ${
+                        className={`h-7 truncate rounded-md px-1 transition-colors whitespace-nowrap ${
                           tab === id ? 'ex-seg-active' : 'ex-muted-btn'
                         }`}
                       >

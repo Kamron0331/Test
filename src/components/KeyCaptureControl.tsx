@@ -79,9 +79,9 @@ export function KeyCaptureControl({
           type="button"
           onClick={() => setCapturing((p) => !p)}
           title={capturing ? 'Press any key to bind' : 'Click to rebind key'}
-          className={`flex h-9 min-w-0 flex-1 items-center rounded-xl px-3 text-xs font-medium transition-all ${
+          className={`flex h-9 min-w-0 flex-1 items-center rounded-lg px-3 text-xs font-medium transition-colors ${
             capturing
-              ? 'border border-[var(--ex-accent)] bg-white/[0.12] shadow-[0_0_0_3px_color-mix(in_srgb,var(--ex-accent)_20%,transparent)]'
+              ? 'border border-[var(--ex-accent)] bg-white/[0.08]'
               : 'ex-field justify-between'
           }`}
         >

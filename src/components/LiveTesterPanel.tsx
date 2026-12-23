@@ -25,11 +25,21 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
 
   const runRef = useRef(false);
   const tRef = useRef<number | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
   const cRef = useRef(0);
   const sRef = useRef(0);
   const lastNativeCountRef = useRef(0);
   const cfgRef = useRef(config);
   cfgRef.current = config;
+
+  const triggerPulse = useCallback(() => {
+    setPulse(true);
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => {
+      pulseTimerRef.current = null;
+      setPulse(false);
+    }, 55);
+  }, []);
 
   const stop = useCallback(() => {
     runRef.current = false;
@@ -38,6 +48,10 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
     if (tRef.current !== null) {
       window.clearTimeout(tRef.current);
       tRef.current = null;
+    }
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
     }
     if (inDesktop) {
       void stopNativeEngine();
@@ -52,8 +66,7 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
     const elapsed = Math.max(0.05, (performance.now() - sRef.current) / 1000);
     setCount(cRef.current);
     setRate(cRef.current / elapsed);
-    setPulse(true);
-    window.setTimeout(() => setPulse(false), 45);
+    triggerPulse();
 
     if (cfg.engineMode === 'key') {
       const ch = cfg.keyMode === 'text' ? cfg.textPayload + (cfg.pressEnterAfterText ? '↵' : '') : vkToCharOutput(cfg.vkCode, cfg.keyLabel);
@@ -66,7 +79,7 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
     }
     const iv = totalIntervalMs(cfg);
     tRef.current = window.setTimeout(tick, iv);
-  }, [stop]);
+  }, [stop, triggerPulse]);
 
   const start = useCallback(() => {
     if (runRef.current) return;
@@ -95,37 +108,48 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
 
   useEffect(() => {
     if (!inDesktop) return;
+    let inFlight = false;
+    let cancelled = false;
+    const pollMs = active ? 60 : 150;
     const id = window.setInterval(async () => {
-      const st = await pollNativeEngine();
-      if (!st) return;
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const st = await pollNativeEngine();
+        if (cancelled || !st) return;
 
-      if (st.actionReq === 1 && !runRef.current) {
-        start();
-        return;
-      }
-      if (st.actionReq === 2 && runRef.current) {
-        stop();
-        return;
-      }
+        if (st.actionReq === 1 && !runRef.current) {
+          start();
+          return;
+        }
+        if (st.actionReq === 2 && runRef.current) {
+          stop();
+          return;
+        }
 
-      if (st.count !== lastNativeCountRef.current) {
-        lastNativeCountRef.current = st.count;
-        cRef.current = st.count;
-        setCount(st.count);
-        const elapsed = Math.max(0.05, (performance.now() - sRef.current) / 1000);
-        setRate(st.count / elapsed);
-        setPulse(true);
-        window.setTimeout(() => setPulse(false), 45);
-      }
+        if (st.count !== lastNativeCountRef.current) {
+          lastNativeCountRef.current = st.count;
+          cRef.current = st.count;
+          setCount(st.count);
+          const elapsed = Math.max(0.05, (performance.now() - sRef.current) / 1000);
+          setRate(st.count / elapsed);
+          triggerPulse();
+        }
 
-      if (runRef.current && !st.running && performance.now() - sRef.current > 250) {
-        runRef.current = false;
-        setActive(false);
-        setPulse(false);
+        if (runRef.current && !st.running && performance.now() - sRef.current > 250) {
+          runRef.current = false;
+          setActive(false);
+          setPulse(false);
+        }
+      } finally {
+        inFlight = false;
       }
-    }, 50);
-    return () => window.clearInterval(id);
-  }, [inDesktop, start, stop]);
+    }, pollMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [inDesktop, active, start, stop, triggerPulse]);
 
   useEffect(() => {
     if (inDesktop) return;
@@ -158,9 +182,9 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
         <button
           type="button"
           onClick={toggle}
-          className={`flex h-10 flex-1 items-center justify-center gap-2 rounded-xl text-[13px] font-semibold whitespace-nowrap ${
+          className={`flex h-9 flex-1 items-center justify-center gap-2 rounded-lg text-[12.5px] font-semibold whitespace-nowrap ${
             active
-              ? 'bg-zinc-100 text-zinc-950 shadow-[0_6px_20px_-8px_rgba(255,255,255,0.45)] transition-all hover:bg-white active:scale-[0.985]'
+              ? 'bg-zinc-100 text-zinc-950 transition-colors hover:bg-white active:scale-[0.985]'
               : 'ex-accent-btn'
           }`}
         >
@@ -170,9 +194,9 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
             <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
           )}
           <span>{active ? 'Stop' : inDesktop ? 'Start' : 'Start Test'}</span>
-          <kbd className="rounded-md bg-black/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-tight">
+          <span className="font-mono text-[10.5px] font-medium opacity-70">
             {config.hotkeyLabel}
-          </kbd>
+          </span>
         </button>
 
         {onToggleAhk && (
@@ -181,9 +205,9 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
             onClick={onToggleAhk}
             title="Open AHK script runner"
             aria-label="Open AHK script runner"
-            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl font-mono text-[10px] font-semibold tracking-wider ${
+            className={`flex h-9 w-10 shrink-0 items-center justify-center rounded-lg font-mono text-[10px] font-semibold tracking-wider ${
               ahkOpen
-                ? 'border border-[var(--ex-accent)] bg-white/[0.12] text-white'
+                ? 'border border-[var(--ex-accent)] bg-white/[0.08] text-zinc-100'
                 : 'ex-btn-ghost text-zinc-300'
             }`}
           >
@@ -203,7 +227,7 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
           }}
           aria-label="Reset counter"
           title="Reset counter"
-          className="ex-btn-ghost flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-zinc-300"
+          className="ex-btn-ghost flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-300"
         >
           <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -227,6 +251,10 @@ export function LiveTesterPanel({config, ahkOpen = false, onToggleAhk}: LiveTest
             : 'Ready'}
         </span>
         <span className="font-mono text-[11px] tabular-nums" style={{color: 'var(--ex-mono-text)'}}>
+          {count === 69 && <span className="mr-1.5 font-sans text-[10px] opacity-65">nice</span>}
+          {count === 420 && <span className="mr-1.5 font-sans text-[10px] opacity-65">chill</span>}
+          {count === 1000 && <span className="mr-1.5 font-sans text-[10px] opacity-65">1k club</span>}
+          {count === 1337 && <span className="mr-1.5 font-sans text-[10px] opacity-65">leet</span>}
           {count.toLocaleString()}
           <span className="mx-1.5" style={{color: 'var(--ex-muted)'}}>·</span>
           {rate.toFixed(1)}/s

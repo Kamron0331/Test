@@ -181,6 +181,27 @@ mod native {
     const RDW_ALLCHILDREN: u32 = 0x0080;
     const RDW_UPDATENOW: u32 = 0x0100;
 
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_MOVE: u32 = 0x0003;
+    const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+    const DOCK_SUBCLASS_ID: usize = 0x4558_5049;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize,
+            u_id_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(hwnd: isize, u_msg: u32, w_param: usize, l_param: isize) -> isize;
+    }
+
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
     struct Point {
@@ -213,6 +234,16 @@ mod native {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     static HOT_VK: AtomicI32 = AtomicI32::new(0x75); // F6
     static KILL_VK: AtomicI32 = AtomicI32::new(0x77); // F8
+
+    use std::sync::atomic::AtomicIsize;
+
+    // Lock-free coordinates read directly inside the Win32 drag loop (zero mutex contention)
+    static DOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+    static DOCK_PARENT_HWND: AtomicIsize = AtomicIsize::new(0);
+    static DOCK_OFF_X: AtomicI32 = AtomicI32::new(0);
+    static DOCK_OFF_Y: AtomicI32 = AtomicI32::new(0);
+    static SUBCLASSED_PARENT: AtomicIsize = AtomicIsize::new(0);
     static HOLD_MODE: AtomicBool = AtomicBool::new(false);
     static HOTKEY_BLOCKED: AtomicBool = AtomicBool::new(false);
     static ACTION_REQ: AtomicI32 = AtomicI32::new(0); // 0=none, 1=start, 2=stop
@@ -777,6 +808,98 @@ mod native {
         (0, 0)
     }
 
+    fn sync_dock_atomics(hwnd: isize, parent_hwnd: isize, docked: bool, rect: (i32, i32, i32, i32)) {
+        DOCK_OFF_X.store(rect.0, Ordering::Relaxed);
+        DOCK_OFF_Y.store(rect.1, Ordering::Relaxed);
+        DOCK_PARENT_HWND.store(parent_hwnd, Ordering::Relaxed);
+        DOCK_HWND.store(hwnd, Ordering::Relaxed);
+        DOCK_ACTIVE.store(docked && hwnd != 0 && parent_hwnd != 0, Ordering::Release);
+    }
+
+    fn fast_move_overlay(parent_hwnd: isize) {
+        if !DOCK_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let hwnd = DOCK_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 || parent_hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if IsIconic(parent_hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                return;
+            }
+            let mut pt = Point {
+                x: DOCK_OFF_X.load(Ordering::Relaxed),
+                y: DOCK_OFF_Y.load(Ordering::Relaxed),
+            };
+            ClientToScreen(parent_hwnd, &mut pt);
+            // Pure GPU-composited move: zero resize, zero Z-order churn, zero RedrawWindow stall
+            SetWindowPos(
+                hwnd,
+                0,
+                pt.x,
+                pt.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    extern "system" fn dock_subclass_proc(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        let res = unsafe { DefSubclassProc(hwnd, u_msg, w_param, l_param) };
+        match u_msg {
+            WM_MOVE | WM_WINDOWPOSCHANGED => {
+                fast_move_overlay(hwnd);
+            }
+            WM_DESTROY => {
+                DOCK_ACTIVE.store(false, Ordering::Release);
+                DOCK_HWND.store(0, Ordering::Relaxed);
+                DOCK_PARENT_HWND.store(0, Ordering::Relaxed);
+                let _ = SUBCLASSED_PARENT.compare_exchange(
+                    hwnd,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                unsafe {
+                    RemoveWindowSubclass(hwnd, dock_subclass_proc, u_id_subclass);
+                }
+            }
+            _ => {}
+        }
+        res
+    }
+
+    fn ensure_dock_subclass(parent_hwnd: isize) {
+        if parent_hwnd == 0 {
+            return;
+        }
+        let prev = SUBCLASSED_PARENT.load(Ordering::SeqCst);
+        if prev == parent_hwnd {
+            return;
+        }
+        unsafe {
+            if prev != 0 && IsWindow(prev) != 0 {
+                RemoveWindowSubclass(prev, dock_subclass_proc, DOCK_SUBCLASS_ID);
+            }
+            if SetWindowSubclass(parent_hwnd, dock_subclass_proc, DOCK_SUBCLASS_ID, 0) != 0 {
+                SUBCLASSED_PARENT.store(parent_hwnd, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Positions an owned borderless WS_POPUP window directly over the monitor glass
     /// in screen coordinates so WebView2's DirectComposition compositor can NEVER cover it.
     fn position_owned_overlay(
@@ -807,6 +930,31 @@ mod native {
             let parent_topmost = (GetWindowLongPtrW(parent_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             let overlay_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             let topmost_changed = parent_topmost != overlay_topmost;
+            let is_vis = IsWindowVisible(hwnd) != 0;
+
+            let mut cur = Rect::default();
+            let got_rect = GetWindowRect(hwnd, &mut cur) != 0;
+            let same_pos = got_rect && cur.left == pt.x && cur.top == pt.y;
+            let same_size = got_rect && (cur.right - cur.left) == w && (cur.bottom - cur.top) == h;
+
+            if same_pos && same_size && is_vis && !topmost_changed && !sync_zorder && !force_redraw {
+                return;
+            }
+
+            // Fast move-only path: never trigger control resize or forced repaint when dragging
+            if same_size && is_vis && !topmost_changed && !sync_zorder && !force_redraw {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    pt.x,
+                    pt.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                return;
+            }
+
             let insert_after = if parent_topmost {
                 HWND_TOPMOST
             } else {
@@ -816,31 +964,26 @@ mod native {
             if !sync_zorder && !topmost_changed {
                 flags |= SWP_NOZORDER;
             }
-            // Skip redundant moves/redraws so live dropdowns and controls never flicker
-            let mut cur = Rect::default();
-            let unchanged = GetWindowRect(hwnd, &mut cur) != 0
-                && cur.left == pt.x
-                && cur.top == pt.y
-                && (cur.right - cur.left) == w
-                && (cur.bottom - cur.top) == h
-                && IsWindowVisible(hwnd) != 0
-                && !topmost_changed;
-            if !unchanged || sync_zorder || force_redraw {
-                SetWindowPos(hwnd, insert_after, pt.x, pt.y, w, h, flags);
+            if same_size {
+                flags |= SWP_NOSIZE;
+            }
+            SetWindowPos(hwnd, insert_after, pt.x, pt.y, w, h, flags);
+            if !is_vis {
                 ShowWindow(hwnd, SW_SHOWNA);
-                if force_redraw || !unchanged {
-                    RedrawWindow(
-                        hwnd,
-                        0,
-                        0,
-                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-                    );
-                }
+            }
+            if force_redraw {
+                RedrawWindow(
+                    hwnd,
+                    0,
+                    0,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
             }
         }
     }
 
     fn dock_hwnd(hwnd: isize, parent_hwnd: isize, rect: (i32, i32, i32, i32)) -> (isize, isize) {
+        ensure_dock_subclass(parent_hwnd);
         unsafe {
             let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let orig_exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -869,12 +1012,14 @@ mod native {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
+            sync_dock_atomics(hwnd, parent_hwnd, true, rect);
             position_owned_overlay(hwnd, parent_hwnd, rect, true, true);
             (orig_style, orig_exstyle)
         }
     }
 
     fn undock_hwnd(hwnd: isize, orig_style: isize, orig_exstyle: isize) {
+        sync_dock_atomics(0, 0, false, (0, 0, 0, 0));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
             if orig_style != 0 {
@@ -894,6 +1039,13 @@ mod native {
     }
 
     pub fn sync_dock_position(parent_hwnd: isize) {
+        // Fast path during dragging — avoids mutex lock completely
+        if DOCK_ACTIVE.load(Ordering::Acquire)
+            && DOCK_PARENT_HWND.load(Ordering::Relaxed) == parent_hwnd
+        {
+            fast_move_overlay(parent_hwnd);
+            return;
+        }
         let (hwnd, docked, rect) = {
             let st = ahk_state().lock().unwrap();
             (st.hwnd, st.docked, st.rect)
@@ -1136,6 +1288,7 @@ mod native {
     }
 
     fn stop_locked(st: &mut AhkState) {
+        sync_dock_atomics(0, 0, false, (0, 0, 0, 0));
         if st.hwnd != 0 && unsafe { IsWindow(st.hwnd) } != 0 {
             undock_hwnd(st.hwnd, st.orig_style, st.orig_exstyle);
         }
@@ -1300,6 +1453,7 @@ mod native {
             st.rect = (x, y, width.max(120), height.max(90));
             (st.hwnd, st.parent_hwnd, st.docked, st.rect)
         };
+        sync_dock_atomics(hwnd, parent_hwnd, docked, rect);
         if docked && hwnd != 0 && parent_hwnd != 0 {
             position_owned_overlay(hwnd, parent_hwnd, rect, false, false);
         }

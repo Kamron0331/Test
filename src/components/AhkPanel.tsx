@@ -13,7 +13,7 @@ import {
   RotateCw,
   Square,
 } from 'lucide-react';
-import {ChangeEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {ChangeEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AHK_SAMPLES,
   AhkActionKind,
@@ -92,7 +92,8 @@ export function AhkPanel({
   const [nativePid, setNativePid] = useState(0);
   const [nativeSize, setNativeSize] = useState<{width: number; height: number} | null>(null);
 
-  const parsed = useMemo(() => parseAhkScript(config.ahkScript), [config.ahkScript]);
+  const deferredScript = useDeferredValue(config.ahkScript);
+  const parsed = useMemo(() => parseAhkScript(deferredScript), [deferredScript]);
   const displayTitle =
     parsed.guiTitle || (scriptName ? scriptName.replace(/\.(ahk|txt)$/i, '') : 'Macro Window');
 
@@ -175,32 +176,48 @@ export function AhkPanel({
   // Poll the running AutoHotkey process and capture its real window dimensions
   useEffect(() => {
     if (!inDesktop || simState === 'idle') return;
+    let inFlight = false;
+    let cancelled = false;
     const id = window.setInterval(async () => {
-      const st = await pollNativeAhk();
-      if (!st) return;
-      setNativeHasWindow(st.hasWindow);
-      setNativePid(st.pid);
-      if (st.hasWindow && st.winWidth >= 80 && st.winHeight >= 60) {
-        const fitted = fitNativeCssSize(st.winWidth, st.winHeight);
-        if (fitted) {
-          setNativeSize((prev) =>
-            prev && prev.width === fitted.width && prev.height === fitted.height ? prev : fitted
-          );
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const st = await pollNativeAhk();
+        if (cancelled || !st) return;
+        setNativeHasWindow(st.hasWindow);
+        setNativePid(st.pid);
+        if (st.hasWindow && st.winWidth >= 80 && st.winHeight >= 60) {
+          const fitted = fitNativeCssSize(st.winWidth, st.winHeight);
+          if (fitted) {
+            setNativeSize((prev) =>
+              prev && prev.width === fitted.width && prev.height === fitted.height ? prev : fitted
+            );
+          }
         }
+        if (st.message) setStatusNote(st.message);
+        if (!st.alive) {
+          resetNativeState();
+        }
+      } finally {
+        inFlight = false;
       }
-      if (st.message) setStatusNote(st.message);
-      if (!st.alive) {
-        resetNativeState();
-      }
-    }, 300);
-    return () => window.clearInterval(id);
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [inDesktop, simState, resetNativeState]);
 
-  // Keep the embedded real Win32 AHK HWND locked 1:1 to the auto-fitted monitor glass
+  // Keep the embedded real Win32 AHK HWND locked 1:1 to the viewport frame (deduplicated)
   useEffect(() => {
     if (!inDesktop || !docked || simState === 'idle' || !nativeHasWindow) return;
+    let lastKey = '';
     const syncRect = () => {
-      void updateNativeAhkDockRect(getDockRect());
+      const next = getDockRect();
+      const key = `${next.x},${next.y},${next.width},${next.height}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      void updateNativeAhkDockRect(next);
     };
     const raf = window.requestAnimationFrame(syncRect);
     const t1 = window.setTimeout(syncRect, 60);
@@ -310,13 +327,6 @@ export function AhkPanel({
     window.setTimeout(() => setCopied(false), 1600);
   };
 
-  const ledColor =
-    simState === 'running'
-      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
-      : simState === 'paused'
-        ? 'bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.85)]'
-        : 'bg-zinc-600';
-
   const isNativeFitted = Boolean(inDesktop && docked && simState !== 'idle' && nativeHasWindow && nativeSize);
 
   return (
@@ -417,26 +427,30 @@ export function AhkPanel({
         </div>
       </div>
 
-      {/* Physical Monitor Frame — auto-sizes tightly around the real native AutoHotkey window */}
-      <div className="flex flex-col items-center pt-0.5">
+      {/* Clean native viewport frame — wraps tightly around the real AutoHotkey window */}
+      <div className="flex flex-col items-center">
         <div
-          className="ex-monitor-bezel rounded-[18px] border border-white/[0.14] p-2.5 pb-2 transition-[width] duration-200"
-          style={isNativeFitted && nativeSize ? {width: `${nativeSize.width + 22}px`, maxWidth: '100%'} : {width: '100%'}}
+          className="ex-monitor-bezel overflow-hidden rounded-[10px]"
+          style={isNativeFitted && nativeSize ? {width: `${nativeSize.width + 2}px`, maxWidth: '100%'} : {width: '100%'}}
         >
-          <div className="mb-1.5 flex items-center justify-between px-2">
-            <span className="truncate text-[9.5px] font-medium tracking-wide text-zinc-400">
+          <div className="flex h-7 items-center justify-between gap-2 bg-[#141417] px-2.5">
+            <span className="truncate text-[11px] font-medium text-zinc-300">
               {displayTitle}
             </span>
-            <span className="h-1.5 w-1.5 rounded-full bg-zinc-700" aria-hidden="true" />
-            <span className="font-mono text-[9.5px] text-zinc-400 tabular-nums">
-              {simState === 'idle' ? 'Standby' : formatElapsed(elapsedSec)}
-            </span>
+            <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500 tabular-nums">
+              {isNativeFitted && nativeSize && (
+                <span>{nativeSize.width} × {nativeSize.height}</span>
+              )}
+              <span className={simState === 'running' ? 'text-emerald-400' : 'text-zinc-500'}>
+                {simState === 'running' ? formatElapsed(elapsedSec) : 'Idle'}
+              </span>
+            </div>
           </div>
 
           <div
             ref={monitorGlassRef}
-            className={`ex-monitor-screen relative mx-auto flex items-center justify-center overflow-hidden rounded-[10px] transition-[width,height] duration-200 ${
-              isNativeFitted ? '' : 'h-[320px] w-full'
+            className={`ex-monitor-screen relative mx-auto flex items-center justify-center overflow-hidden ${
+              isNativeFitted ? '' : 'h-[300px] w-full'
             }`}
             style={
               isNativeFitted && nativeSize
@@ -444,27 +458,14 @@ export function AhkPanel({
                 : undefined
             }
           >
-            {!isNativeFitted && (
-              <div
-                className="pointer-events-none absolute inset-0 opacity-[0.05]"
-                style={{
-                  backgroundImage:
-                    'linear-gradient(to right, #fff 1px, transparent 1px), linear-gradient(to bottom, #fff 1px, transparent 1px)',
-                  backgroundSize: '28px 28px',
-                }}
-                aria-hidden="true"
-              />
-            )}
-
             {!docked ? (
-              <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
-                <ExternalLink className="h-8 w-8 text-zinc-500" aria-hidden="true" />
+              <div className="flex flex-col items-center gap-3 px-6 text-center">
                 <div className="space-y-1">
-                  <p className="text-[13px] font-semibold text-zinc-100">
+                  <p className="text-[12.5px] font-semibold text-zinc-100">
                     {displayTitle} is popped out
                   </p>
                   <p className="max-w-[300px] text-[11px] leading-relaxed text-zinc-400">
-                    The real macro window is floating on its own outside ExpieTask.
+                    The macro window is running separately on your desktop.
                   </p>
                 </div>
                 <button
@@ -473,70 +474,49 @@ export function AhkPanel({
                   className="ex-accent-btn flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[11.5px] font-semibold"
                 >
                   <MonitorUp className="h-3.5 w-3.5" aria-hidden="true" />
-                  Dock back inside monitor
+                  Dock back in
                 </button>
               </div>
             ) : inDesktop && simState !== 'idle' ? (
               !nativeHasWindow ? (
-                <div className="relative z-10 flex flex-col items-center gap-2 px-6 text-center">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-400/25 bg-emerald-400/10">
-                    <Monitor className="h-5 w-5 text-emerald-300" aria-hidden="true" />
-                  </div>
-                  <p className="text-[12.5px] font-semibold text-white">
-                    {displayTitle} running{nativePid ? ` (PID ${nativePid})` : ''}
+                <div className="flex flex-col items-center gap-1.5 px-6 text-center">
+                  <Monitor className="h-5 w-5 text-zinc-500" aria-hidden="true" />
+                  <p className="text-[12.5px] font-medium text-zinc-200">
+                    Waiting for {displayTitle}{nativePid ? ` (${nativePid})` : ''}
                   </p>
-                  <p className="max-w-[340px] text-[11px] leading-relaxed text-zinc-400">
-                    Waiting for AutoHotkey to open its real window so the monitor can wrap around it.
+                  <p className="max-w-[320px] text-[11px] leading-relaxed text-zinc-500">
+                    The window will snap here as soon as AutoHotkey opens it.
                   </p>
                 </div>
               ) : null
             ) : (
-              <div className="relative z-10 flex flex-col items-center gap-3 px-6 text-center">
-                <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.04]">
-                  <Monitor className="h-5 w-5 text-[var(--ex-accent)]" aria-hidden="true" />
-                </div>
+              <div className="flex flex-col items-center gap-3 px-6 text-center">
                 <div className="space-y-1">
-                  <p className="text-[13.5px] font-semibold text-white">{displayTitle}</p>
-                  <p className="max-w-[340px] text-[11px] leading-relaxed text-zinc-400">
+                  <p className="text-[13px] font-semibold text-zinc-100">{displayTitle}</p>
+                  <p className="max-w-[320px] text-[11px] leading-relaxed text-zinc-500">
                     {inDesktop
-                      ? 'Press Launch to run this script and fit the monitor tightly around its real AutoHotkey window.'
-                      : 'The real AutoHotkey window docks right here in the Windows desktop app and auto-fits this screen around it.'}
+                      ? 'Launch to run this script and fit the frame tightly around its real AutoHotkey window.'
+                      : 'Runs natively inside the Windows desktop app with the real AutoHotkey window docked here.'}
                   </p>
                 </div>
                 {inDesktop && (
                   <button
                     type="button"
                     onClick={() => void handleActionClick('run', 'Launch')}
-                    className="ex-accent-btn flex h-9 items-center gap-1.5 rounded-xl px-4 text-[12px] font-semibold"
+                    className="ex-accent-btn flex h-8 items-center gap-1.5 rounded-lg px-4 text-[11.5px] font-semibold"
                   >
-                    <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                    Launch inside monitor
+                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                    Launch
                   </button>
                 )}
               </div>
             )}
           </div>
-
-          <div className="mt-2 flex items-center justify-between gap-2 px-1.5">
-            <span className="font-mono text-[9.5px] text-zinc-500 tabular-nums">
-              {isNativeFitted && nativeSize ? `${nativeSize.width} × ${nativeSize.height}` : 'Auto-fit'}
-            </span>
-
-            <div className="flex items-center gap-1.5">
-              <span className={`h-2 w-2 rounded-full transition-colors ${ledColor}`} aria-hidden="true" />
-              <span className="text-[10px] font-medium text-zinc-400">
-                {simState === 'running' ? 'Live' : 'Off'}
-              </span>
-            </div>
-          </div>
         </div>
-
-        <div className="ex-monitor-neck h-4 w-16 rounded-b-sm" aria-hidden="true" />
-        <div className="ex-monitor-base h-2 w-44 rounded-full" aria-hidden="true" />
       </div>
 
-      {/* Simple transport buttons */}
-      <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+      {/* Transport controls */}
+      <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
         {parsed.actions.map((act) => {
           const isPrimary = act.id === 'run';
           const Icon =
@@ -552,8 +532,8 @@ export function AhkPanel({
               key={`${act.id}-${act.label}`}
               type="button"
               onClick={() => void handleActionClick(act.id, act.label)}
-              className={`flex h-9 items-center justify-center gap-1.5 rounded-xl px-4 text-[12px] font-semibold transition-all whitespace-nowrap ${
-                isPrimary ? 'ex-accent-btn' : 'ex-btn-ghost text-zinc-100'
+              className={`flex h-8 items-center justify-center gap-1.5 rounded-lg px-3.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+                isPrimary ? 'ex-accent-btn font-semibold' : 'ex-btn-ghost text-zinc-200'
               }`}
             >
               <Icon className="h-3.5 w-3.5" aria-hidden="true" />
